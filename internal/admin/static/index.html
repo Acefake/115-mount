@@ -23,19 +23,21 @@
       background: var(--bg); color: var(--text);
     }
     .wrap { max-width: 820px; margin: 0 auto; display: grid; gap: 16px; }
-    header { display: flex; justify-content: space-between; align-items: center; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .title-group { display: flex; align-items: baseline; gap: 8px; }
     h1 { margin: 0; font-size: 20px; font-weight: 600; }
     .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; background: var(--card); border: 1px solid var(--border); }
     .badge.ok { color: var(--ok); border-color: rgba(34,197,94,.4); }
     .badge.warn { color: #f59e0b; border-color: rgba(245,158,11,.4); }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; display: grid; gap: 12px; }
+    .card.update-banner { border-color: rgba(59,130,246,.55); background: #131b2b; }
     .card h2 { margin: 0; font-size: 15px; font-weight: 600; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
     .stat { background: #101319; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
     .stat .k { color: var(--muted); font-size: 12px; }
     .stat .v { font-size: 16px; font-weight: 600; margin-top: 2px; }
-    input, textarea {
+    input[type="text"], input:not([type]), textarea {
       width: 100%; background: #0d1015; color: var(--text);
       border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font: inherit;
     }
@@ -50,14 +52,30 @@
     .err { color: var(--err); font-size: 13px; }
     code { background: #0d1015; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
     img.qr { width: 160px; height: 160px; border-radius: 8px; background: #fff; padding: 6px; }
+    label.toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
-      <h1>115-mount</h1>
-      <span id="loginBadge" class="badge warn">加载中…</span>
+      <div class="title-group">
+        <h1>115-mount</h1>
+        <span id="verTag" class="muted"></span>
+      </div>
+      <div class="row">
+        <label class="toggle"><input type="checkbox" id="autostartChk" /> 开机自启</label>
+        <button class="sec" id="checkUpdateBtn">检查更新</button>
+        <span id="loginBadge" class="badge warn">加载中…</span>
+      </div>
     </header>
+
+    <div id="updateBanner" class="card update-banner" style="display:none;">
+      <div class="row" style="justify-content:space-between;">
+        <h2 id="updateTitle">发现新版本</h2>
+        <button id="applyUpdateBtn">立即更新并重启</button>
+      </div>
+      <div id="updateMsg" class="muted"></div>
+    </div>
 
     <div class="card">
       <h2>账号与空间</h2>
@@ -122,41 +140,96 @@
       if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
       return data;
     }
-    async function refresh() {
-      const s = await api('/api/status');
-      const badge = $('loginBadge');
-      if (s.logged_in) {
-        badge.className = 'badge ok';
-        badge.textContent = '已登录 · ' + (s.user_name || s.user_id || '115');
-        $('loginBox').style.display = 'none';
-        const sp = s.space ? ` · 剩余 ${fmt(s.space.remain)} / ${fmt(s.space.total)}` : '';
-        $('accountBox').innerHTML = `<span>${s.user_name || s.user_id}${sp}</span><button class="sec" id="logoutBtn">退出登录</button>`;
-        $('logoutBtn').onclick = async () => { await api('/api/logout', { method: 'POST' }); refresh(); };
+    function renderUpdate(u) {
+      if (!u) return;
+      const banner = $('updateBanner');
+      const title = $('updateTitle');
+      const msg = $('updateMsg');
+      const btn = $('applyUpdateBtn');
+      if (u.state === 'available') {
+        banner.style.display = 'grid';
+        title.textContent = `发现新版本 v${u.latest_version}（当前 v${u.current_version}）`;
+        msg.textContent = u.release_notes || '点击右侧按钮下载、校验 SHA-256 并自动重启生效。';
+        btn.style.display = 'inline-block';
+        btn.disabled = false;
+      } else if (u.state === 'downloading' || u.state === 'installing' || u.state === 'restarting') {
+        banner.style.display = 'grid';
+        title.textContent = u.state === 'downloading' ? `正在下载更新 (${u.progress}%)…` : '正在安装并重启…';
+        msg.textContent = u.state === 'restarting' ? '新版本正在启动，页面将在几秒后自动恢复。' : '下载完成后会自动校验 SHA-256 并重启。';
+        btn.style.display = 'none';
+      } else if (u.state === 'error' && u.error) {
+        banner.style.display = 'grid';
+        title.textContent = '更新检查/安装失败';
+        msg.textContent = u.error;
+        btn.style.display = 'none';
       } else {
-        badge.className = 'badge warn';
-        badge.textContent = '未登录';
-        $('accountBox').innerHTML = '<span class="muted">请先扫码或导入 Cookie</span>';
-        $('loginBox').style.display = 'grid';
+        banner.style.display = 'none';
       }
-      $('driverHint').textContent = `${s.mount.platform} · ${s.mount.driver_hint}`;
-      if (!$('mountPoint').value) $('mountPoint').value = s.mount_point || (s.mount.platform === 'windows' ? 'X:' : '/Volumes/115');
-      $('mountBtn').disabled = !s.logged_in || s.mount.mounted;
-      $('unmountBtn').disabled = !s.mount.mounted;
-      $('mountState').textContent = s.mount.mounted ? `已挂载：${s.mount.mount_point}` : '当前未挂载到本地路径';
-      $('mountErr').textContent = s.mount.last_error || '';
-      $('davUrl').textContent = s.webdav_url;
-      $('davUser').textContent = s.webdav_user;
-      $('davPass').textContent = s.webdav_pass;
-      const c = s.cache;
-      const hitRate = (c.chunks.hits + c.chunks.misses) ? ((c.chunks.hits / (c.chunks.hits + c.chunks.misses)) * 100).toFixed(1) + '%' : '-';
-      const dirRate = (c.dir_hits + c.dir_misses) ? ((c.dir_hits / (c.dir_hits + c.dir_misses)) * 100).toFixed(1) + '%' : '-';
-      $('cacheGrid').innerHTML = `
-        <div class="stat"><div class="k">分片缓存</div><div class="v">${fmt(c.chunks.used_bytes)} / ${fmt(c.chunks.budget_bytes)}</div></div>
-        <div class="stat"><div class="k">分片命中率</div><div class="v">${hitRate}</div></div>
-        <div class="stat"><div class="k">目录缓存命中率</div><div class="v">${dirRate} (${c.dirs} 目录)</div></div>
-        <div class="stat"><div class="k">直链缓存</div><div class="v">${c.urls} 条</div></div>
-      `;
     }
+    async function refresh() {
+      try {
+        const s = await api('/api/status');
+        $('verTag').textContent = 'v' + (s.version || '0.1.0');
+        $('autostartChk').checked = !!s.autostart;
+        renderUpdate(s.update);
+        const badge = $('loginBadge');
+        if (s.logged_in) {
+          badge.className = 'badge ok';
+          badge.textContent = '已登录 · ' + (s.user_name || s.user_id || '115');
+          $('loginBox').style.display = 'none';
+          const sp = s.space ? ` · 剩余 ${fmt(s.space.remain)} / ${fmt(s.space.total)}` : '';
+          $('accountBox').innerHTML = `<span>${s.user_name || s.user_id}${sp}</span><button class="sec" id="logoutBtn">退出登录</button>`;
+          $('logoutBtn').onclick = async () => { await api('/api/logout', { method: 'POST' }); refresh(); };
+        } else {
+          badge.className = 'badge warn';
+          badge.textContent = '未登录';
+          $('accountBox').innerHTML = '<span class="muted">请先扫码或导入 Cookie</span>';
+          $('loginBox').style.display = 'grid';
+        }
+        $('driverHint').textContent = `${s.mount.platform} · ${s.mount.driver_hint}`;
+        if (!$('mountPoint').value) $('mountPoint').value = s.mount_point || (s.mount.platform === 'windows' ? 'X:' : '/Volumes/115');
+        $('mountBtn').disabled = !s.logged_in || s.mount.mounted;
+        $('unmountBtn').disabled = !s.mount.mounted;
+        $('mountState').textContent = s.mount.mounted ? `已挂载：${s.mount.mount_point}` : '当前未挂载到本地路径';
+        $('mountErr').textContent = s.mount.last_error || '';
+        $('davUrl').textContent = s.webdav_url;
+        $('davUser').textContent = s.webdav_user;
+        $('davPass').textContent = s.webdav_pass;
+        const c = s.cache;
+        const hitRate = (c.chunks.hits + c.chunks.misses) ? ((c.chunks.hits / (c.chunks.hits + c.chunks.misses)) * 100).toFixed(1) + '%' : '-';
+        const dirRate = (c.dir_hits + c.dir_misses) ? ((c.dir_hits / (c.dir_hits + c.dir_misses)) * 100).toFixed(1) + '%' : '-';
+        $('cacheGrid').innerHTML = `
+          <div class="stat"><div class="k">分片缓存</div><div class="v">${fmt(c.chunks.used_bytes)} / ${fmt(c.chunks.budget_bytes)}</div></div>
+          <div class="stat"><div class="k">分片命中率</div><div class="v">${hitRate}</div></div>
+          <div class="stat"><div class="k">目录缓存命中率</div><div class="v">${dirRate} (${c.dirs} 目录)</div></div>
+          <div class="stat"><div class="k">直链缓存</div><div class="v">${c.urls} 条</div></div>
+        `;
+      } catch {}
+    }
+    $('autostartChk').onchange = async e => {
+      try { await api('/api/autostart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: e.target.checked }) }); }
+      catch { refresh(); }
+    };
+    $('checkUpdateBtn').onclick = async () => {
+      $('checkUpdateBtn').disabled = true;
+      $('checkUpdateBtn').textContent = '检查中…';
+      try {
+        const u = await api('/api/update/check', { method: 'POST' });
+        renderUpdate(u);
+        if (u.state === 'up_to_date') {
+          $('checkUpdateBtn').textContent = '已是最新';
+          setTimeout(() => { $('checkUpdateBtn').textContent = '检查更新'; $('checkUpdateBtn').disabled = false; }, 2000);
+          return;
+        }
+      } catch {}
+      $('checkUpdateBtn').textContent = '检查更新';
+      $('checkUpdateBtn').disabled = false;
+    };
+    $('applyUpdateBtn').onclick = async () => {
+      $('applyUpdateBtn').disabled = true;
+      try { await api('/api/update/apply', { method: 'POST' }); } catch (e) { $('updateMsg').textContent = e.message; }
+      refresh();
+    };
     $('qrBtn').onclick = async () => {
       $('authErr').textContent = '';
       clearInterval(pollTimer);
@@ -196,7 +269,7 @@
     };
     $('clearCacheBtn').onclick = async () => { await api('/api/cache/clear', { method: 'POST' }); refresh(); };
     refresh();
-    setInterval(refresh, 5000);
+    setInterval(refresh, 3000);
   </script>
 </body>
 </html>

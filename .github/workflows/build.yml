@@ -3,7 +3,6 @@ name: build
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -20,26 +19,31 @@ jobs:
             goarch: arm64
             cgo: '1'
             ext: ''
-          - runner: macos-13
+            ldflags: '-s -w'
+          - runner: macos-latest
             goos: darwin
             goarch: amd64
             cgo: '1'
             ext: ''
+            ldflags: '-s -w'
           - runner: windows-latest
             goos: windows
             goarch: amd64
-            cgo: '1'
+            cgo: '0'
             ext: '.exe'
+            ldflags: '-s -w -H=windowsgui'
           - runner: ubuntu-latest
             goos: linux
             goarch: amd64
             cgo: '1'
             ext: ''
+            ldflags: '-s -w'
           - runner: ubuntu-24.04-arm
             goos: linux
             goarch: arm64
             cgo: '1'
             ext: ''
+            ldflags: '-s -w'
 
     steps:
       - uses: actions/checkout@v4
@@ -49,9 +53,18 @@ jobs:
       - name: Install Linux FUSE headers
         if: matrix.goos == 'linux'
         run: sudo apt-get update && sudo apt-get install -y libfuse-dev
+      - name: Install macOS FUSE headers
+        if: matrix.goos == 'darwin'
+        run: |
+          brew install --cask macfuse || true
+          sudo mkdir -p /usr/local/include/fuse
+          if [ -d /usr/local/include/fuse ] && [ ! -f /usr/local/include/fuse/fuse.h ]; then
+            git clone --depth 1 --branch fuse-2.9.9 https://github.com/libfuse/libfuse.git /tmp/libfuse
+            sudo cp /tmp/libfuse/include/*.h /usr/local/include/fuse/
+          fi
       - name: Test
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
-        run: go test ./...
+        run: go test -v ./...
       - name: Build binary
         env:
           GOOS: ${{ matrix.goos }}
@@ -59,7 +72,17 @@ jobs:
           CGO_ENABLED: ${{ matrix.cgo }}
         run: |
           mkdir -p dist
-          go build -trimpath -ldflags="-s -w" -o "dist/115-mount-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./cmd/115-mount
+          go build -trimpath -ldflags="${{ matrix.ldflags }}" -o "dist/115-mount-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./cmd/115-mount
+      - name: Package macOS DMG
+        if: matrix.goos == 'darwin'
+        run: |
+          chmod +x packaging/macos/build-dmg.sh
+          ./packaging/macos/build-dmg.sh "dist/115-mount-darwin-${{ matrix.goarch }}" "0.1.0-dev" "${{ matrix.goarch }}" "dist/115-mount-0.1.0-dev-darwin-${{ matrix.goarch }}.dmg"
+      - name: Package Windows NSIS installer
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        run: |
+          makensis /DVERSION="0.1.0-dev" /DBINARY_PATH="..\..\dist\115-mount-windows-amd64.exe" /DOUT_FILE="..\..\dist\115-mount-0.1.0-dev-windows-amd64-setup.exe" packaging\windows\installer.nsi
       - uses: actions/upload-artifact@v4
         with:
           name: 115-mount-${{ matrix.goos }}-${{ matrix.goarch }}
