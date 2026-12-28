@@ -1,0 +1,21 @@
+# 构建产物
+/bin/
+/dist/
+115-mount
+115-mount.exe
+
+# 本地配置与敏感会话
+config.json
+session.json
+*.local.json
+.env*
+
+# 缓存与日志
+*.log
+.cache/
+tmp/
+
+# IDE
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>115-mount · 轻量本地挂载</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e1014;
+      --card: #161920;
+      --border: #252a34;
+      --text: #eef1f6;
+      --muted: #8b94a5;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 24px;
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      background: var(--bg); color: var(--text);
+    }
+    .wrap { max-width: 820px; margin: 0 auto; display: grid; gap: 16px; }
+    header { display: flex; justify-content: space-between; align-items: center; }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; }
+    .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; background: var(--card); border: 1px solid var(--border); }
+    .badge.ok { color: var(--ok); border-color: rgba(34,197,94,.4); }
+    .badge.warn { color: #f59e0b; border-color: rgba(245,158,11,.4); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; display: grid; gap: 12px; }
+    .card h2 { margin: 0; font-size: 15px; font-weight: 600; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+    .stat { background: #101319; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+    .stat .k { color: var(--muted); font-size: 12px; }
+    .stat .v { font-size: 16px; font-weight: 600; margin-top: 2px; }
+    input, textarea {
+      width: 100%; background: #0d1015; color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font: inherit;
+    }
+    button {
+      background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+      padding: 8px 14px; font: inherit; font-weight: 500; cursor: pointer;
+    }
+    button.sec { background: #232833; color: var(--text); }
+    button.danger { background: #7f1d1d; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .err { color: var(--err); font-size: 13px; }
+    code { background: #0d1015; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
+    img.qr { width: 160px; height: 160px; border-radius: 8px; background: #fff; padding: 6px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>115-mount</h1>
+      <span id="loginBadge" class="badge warn">加载中…</span>
+    </header>
+
+    <div class="card">
+      <h2>账号与空间</h2>
+      <div id="accountBox" class="row"></div>
+      <div id="loginBox" style="display:none; gap:12px;">
+        <div class="row">
+          <button id="qrBtn">扫码登录</button>
+          <span id="qrStatus" class="muted"></span>
+        </div>
+        <div id="qrWrap" style="display:none;">
+          <img id="qrImg" class="qr" alt="115 登录二维码" />
+        </div>
+        <div class="muted">或者直接导入 Cookie：</div>
+        <textarea id="cookieInput" rows="2" placeholder="UID=...; CID=...; SEID=...; KID=..."></textarea>
+        <div><button class="sec" id="cookieBtn">导入 Cookie</button></div>
+      </div>
+      <div id="authErr" class="err"></div>
+    </div>
+
+    <div class="card">
+      <h2>本地盘符 / 目录挂载（FUSE / macFUSE / WinFsp）</h2>
+      <div class="muted" id="driverHint"></div>
+      <div class="row">
+        <input id="mountPoint" style="flex:1; min-width:220px;" placeholder="macOS: /Volumes/115   Windows: X:   Linux: /mnt/115" />
+        <button id="mountBtn">挂载到本地</button>
+        <button class="danger" id="unmountBtn">卸载</button>
+      </div>
+      <div id="mountState" class="muted"></div>
+      <div id="mountErr" class="err"></div>
+    </div>
+
+    <div class="card">
+      <h2>零驱动 WebDAV 直连</h2>
+      <div class="grid">
+        <div class="stat"><div class="k">地址</div><div class="v" style="font-size:13px;"><code id="davUrl"></code></div></div>
+        <div class="stat"><div class="k">用户名</div><div class="v" style="font-size:13px;"><code id="davUser"></code></div></div>
+        <div class="stat"><div class="k">密码</div><div class="v" style="font-size:13px;"><code id="davPass"></code></div></div>
+      </div>
+      <div class="muted">macOS Finder 按 ⌘K 输入地址；Windows 映射网络驱动器或用 Infuse / PotPlayer / rclone 直接连接。</div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <h2>缓存与性能</h2>
+        <button class="sec" id="clearCacheBtn">清空缓存</button>
+      </div>
+      <div class="grid" id="cacheGrid"></div>
+    </div>
+  </div>
+  <script>
+    const $ = id => document.getElementById(id);
+    let pollTimer = null;
+    const fmt = b => {
+      if (!b) return '0 B';
+      const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+      const i = Math.min(u.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
+      return (b / Math.pow(1024, i)).toFixed(i ? 1 : 0) + ' ' + u[i];
+    };
+    async function api(path, opts) {
+      const res = await fetch(path, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
+    }
+    async function refresh() {
+      const s = await api('/api/status');
+      const badge = $('loginBadge');
+      if (s.logged_in) {
+        badge.className = 'badge ok';
+        badge.textContent = '已登录 · ' + (s.user_name || s.user_id || '115');
+        $('loginBox').style.display = 'none';
+        const sp = s.space ? ` · 剩余 ${fmt(s.space.remain)} / ${fmt(s.space.total)}` : '';
+        $('accountBox').innerHTML = `<span>${s.user_name || s.user_id}${sp}</span><button class="sec" id="logoutBtn">退出登录</button>`;
+        $('logoutBtn').onclick = async () => { await api('/api/logout', { method: 'POST' }); refresh(); };
+      } else {
+        badge.className = 'badge warn';
+        badge.textContent = '未登录';
+        $('accountBox').innerHTML = '<span class="muted">请先扫码或导入 Cookie</span>';
+        $('loginBox').style.display = 'grid';
+      }
+      $('driverHint').textContent = `${s.mount.platform} · ${s.mount.driver_hint}`;
+      if (!$('mountPoint').value) $('mountPoint').value = s.mount_point || (s.mount.platform === 'windows' ? 'X:' : '/Volumes/115');
+      $('mountBtn').disabled = !s.logged_in || s.mount.mounted;
+      $('unmountBtn').disabled = !s.mount.mounted;
+      $('mountState').textContent = s.mount.mounted ? `已挂载：${s.mount.mount_point}` : '当前未挂载到本地路径';
+      $('mountErr').textContent = s.mount.last_error || '';
+      $('davUrl').textContent = s.webdav_url;
+      $('davUser').textContent = s.webdav_user;
+      $('davPass').textContent = s.webdav_pass;
+      const c = s.cache;
+      const hitRate = (c.chunks.hits + c.chunks.misses) ? ((c.chunks.hits / (c.chunks.hits + c.chunks.misses)) * 100).toFixed(1) + '%' : '-';
+      const dirRate = (c.dir_hits + c.dir_misses) ? ((c.dir_hits / (c.dir_hits + c.dir_misses)) * 100).toFixed(1) + '%' : '-';
+      $('cacheGrid').innerHTML = `
+        <div class="stat"><div class="k">分片缓存</div><div class="v">${fmt(c.chunks.used_bytes)} / ${fmt(c.chunks.budget_bytes)}</div></div>
+        <div class="stat"><div class="k">分片命中率</div><div class="v">${hitRate}</div></div>
+        <div class="stat"><div class="k">目录缓存命中率</div><div class="v">${dirRate} (${c.dirs} 目录)</div></div>
+        <div class="stat"><div class="k">直链缓存</div><div class="v">${c.urls} 条</div></div>
+      `;
+    }
+    $('qrBtn').onclick = async () => {
+      $('authErr').textContent = '';
+      clearInterval(pollTimer);
+      try {
+        const t = await api('/api/login/qr/start', { method: 'POST' });
+        $('qrImg').src = t.image_url;
+        $('qrWrap').style.display = 'block';
+        $('qrStatus').textContent = '请使用 115 App 扫码确认…';
+        pollTimer = setInterval(async () => {
+          try {
+            const p = await api('/api/login/qr/poll');
+            if (p.status === 'scanned') $('qrStatus').textContent = '已扫码，请在手机上确认…';
+            if (p.status === 'confirmed') { clearInterval(pollTimer); $('qrWrap').style.display = 'none'; $('qrStatus').textContent = ''; refresh(); }
+            if (p.status === 'expired' || p.status === 'canceled') { clearInterval(pollTimer); $('qrStatus').textContent = '二维码已失效，请重新生成'; }
+          } catch {}
+        }, 2000);
+      } catch (e) { $('authErr').textContent = e.message; }
+    };
+    $('cookieBtn').onclick = async () => {
+      $('authErr').textContent = '';
+      try {
+        await api('/api/login/cookie', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookie: $('cookieInput').value }) });
+        $('cookieInput').value = '';
+        refresh();
+      } catch (e) { $('authErr').textContent = e.message; }
+    };
+    $('mountBtn').onclick = async () => {
+      $('mountErr').textContent = '';
+      try {
+        await api('/api/mount', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mount_point: $('mountPoint').value }) });
+        refresh();
+      } catch (e) { $('mountErr').textContent = e.message; }
+    };
+    $('unmountBtn').onclick = async () => {
+      $('mountErr').textContent = '';
+      try { await api('/api/unmount', { method: 'POST' }); refresh(); } catch (e) { $('mountErr').textContent = e.message; }
+    };
+    $('clearCacheBtn').onclick = async () => { await api('/api/cache/clear', { method: 'POST' }); refresh(); };
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>
