@@ -1,37 +1,32 @@
 # 115-mount
 
-轻量、独立、高性能的 **115 网盘本地只读挂载工具**（类似轻量版 CloudDrive），不依赖 Electron 或任何媒体库应用。
+轻量、独立、高性能的 **115 网盘跨平台挂载客户端**（对标迷你版 CloudDrive），支持 **macOS / Windows / Linux / Docker NAS**，内置系统托盘与自动更新。
 
-同时提供：
-- **本地文件系统挂载**：基于 `cgofuse` 支持 **macOS（macFUSE / FUSE-T）**、**Windows（WinFsp）**、**Linux（libfuse）**
-- **零驱动 WebDAV 服务**：支持 Finder `⌘K`、Windows、Infuse、PotPlayer、Kodi、rclone 直连
-- **内嵌 Web 管理页**：扫码登录、Cookie 导入、一键挂载/卸载、空间与缓存命中率监控
+## 核心特性（v0.2.0）
 
-## 性能设计（贴近本地盘体验）
+- **本地盘符 / 目录挂载**：基于 `cgofuse` 支持 macOS（macFUSE / FUSE-T）、Windows（WinFsp，免 CGO）、Linux（libfuse），支持**多挂载点并发**与独立**只读防误删锁**。
+- **零驱动 WebDAV**：内置支持 HTTP Range、Basic Auth 与可选读写（`MKCOL` / `MOVE` / `DELETE` / `PUT`）的 WebDAV 服务。
+- **三级极致性能缓存**：
+  - **L1 内存 LRU**（默认 256 MB，4 MB 分片 + 4 路顺序并发预读）
+  - **L2 磁盘 LRU**（默认 10 GB，媒体文件首尾 4 MB `.pin` 常驻保护，冷重启秒开）
+  - **目录 SWR 缓存**（`singleflight` 并发合并 + 过期宽限期 0ms 返回后台静默刷新）
+  - **三级优先级流控与风控退避**（前台播放 > 用户浏览 > 后台扫库/预读；限频时自动指数退避并暂停预读）
+- **可控读写与异步秒传队列**：关闭只读锁后支持新建文件夹、重命名、移动、移入回收站；本地写入落暂存盘即刻返回，后台计算 SHA1 走 115 秒传。
+- **媒体库生态联动**：
+  - 定时增量检测远端变更，支持向 **影盒（yingbox）/ Emby / Jellyfin / 自定义 Webhook** 推送单目录扫库通知。
+  - 一键生成本地 **`.strm` 镜像目录**（指向本机 `/stream/` 直链代理，支持自动清理孤儿 `.strm`）。
+- **桌面客户端与自动更新**：
+  - macOS 纯状态栏 `.app` / `.dmg`、Windows 免 UAC NSIS 安装包、开机自启、自动驱动检测与安装引导。
+  - 基于 GitHub Releases + **国内镜像自动回退** + `sha256sum.txt` 强校验的一键热更新重启。
+  - 自动脱敏诊断日志查看与一键导出。
 
-- **目录缓存**：`singleflight` 并发合并 + **SWR（Stale-While-Revalidate）**，过期宽限期内 0ms 返回旧值并后台无感刷新
-- **分片 LRU 缓存**：默认 **4 MB 分片 + 256 MB 内存预算 + 4 路并发预读（16 MB 预读窗口）**
-- **智能顺序/随机检测**：顺序读触发并发预读，随机 Seek（如拖动视频进度条）只抢目标分片、不浪费带宽
-- **内核级缓存参数**：
-  - macOS：`attr_timeout=60` / `entry_timeout=60` / `negative_timeout=15` / `noappledouble` / `noapplexattr`
-  - Windows（WinFsp）：`FileInfoTimeout=60000` / `DirInfoTimeout=60000` / `ThreadCount=16`
-  - Linux：`kernel_cache` / `max_readahead=16777216`
-- **直链过期自愈**：缓存 `downloadUrl` 并在 403/410 时自动重取并重试 Range 请求
-
-## 快速开始
+## Docker / NAS 部署
 
 ```bash
-go build -o 115-mount ./cmd/115-mount
-./115-mount
+docker compose up -d
 ```
 
-启动后打开管理面板 `http://127.0.0.1:11580/`：
-1. 使用 115 App 扫码登录（或导入 Cookie）
-2. 在「本地盘符 / 目录挂载」中输入路径点击挂载：
-   - **macOS**：`/Volumes/115`（需安装 macFUSE 或 FUSE-T）
-   - **Windows**：`X:`（需安装 WinFsp）
-   - **Linux**：`/mnt/115`（需安装 fuse / fuse3）
-3. 或直接复制 WebDAV 地址给 Finder / Infuse / PotPlayer / rclone（无需安装任何驱动）
+打开 `http://<NAS_IP>:11580/` 扫码登录并配置挂载目录、WebDAV、Webhook 或 STRM 同步。
 
 ## 命令行参数
 
@@ -40,5 +35,7 @@ go build -o 115-mount ./cmd/115-mount
 -listen     HTTP 监听地址（默认 127.0.0.1:11580）
 -mount      启动时自动挂载的本地路径
 -root-cid   挂载的 115 根文件夹 CID（默认 0）
+-headless   无界面后台模式（NAS / Linux 服务器自动启用）
+-no-open    未登录时不自动打开管理页
 -version    显示版本号
 ```

@@ -8,8 +8,11 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/Acefake/115-mount/internal/pan115"
+	"github.com/Acefake/115-mount/internal/provider"
 )
 
 type chunkKey struct {
@@ -28,35 +31,46 @@ type inflightCall struct {
 	err  error
 }
 
-// ChunkCache 提供带 LRU 容量上限、singleflight 去重与顺序预读的 Range 分片缓存。
+// ChunkCache 提供 L1 内存 LRU + L2 磁盘（含头尾常驻）+ singleflight + 顺序预读 + 实时吞吐统计。
 type ChunkCache struct {
-	api          *pan115.CachedClient
+	api          provider.Provider
 	streamClient *http.Client
-	mu           sync.Mutex
-	chunkSize    int64
-	budgetBytes  int64
-	usedBytes    int64
-	readAhead    int
-	ll           *list.List
-	items        map[chunkKey]*list.Element
-	inflight     map[chunkKey]*inflightCall
-	lastEnd      map[string]int64
-	prefetchSem  chan struct{}
-	hits         uint64
-	misses       uint64
+	disk         *DiskCache
+	isThrottled  func() bool
+
+	mu          sync.Mutex
+	chunkSize   int64
+	budgetBytes int64
+	usedBytes   int64
+	readAhead   int
+	ll          *list.List
+	items       map[chunkKey]*list.Element
+	inflight    map[chunkKey]*inflightCall
+	lastEnd     map[string]int64
+	prefetchSem chan struct{}
+	hits        uint64
+	misses      uint64
+
+	activeReads atomic.Int64
+	speedMu     sync.Mutex
+	speedWin    [5]int64
+	speedSec    int64
 }
 
-// CacheStats 记录分片缓存运行指标。
+// CacheStats 记录 L1 内存 + L2 磁盘 + 实时吞吐运行指标。
 type CacheStats struct {
-	UsedBytes   int64  `json:"used_bytes"`
-	BudgetBytes int64  `json:"budget_bytes"`
-	Chunks      int    `json:"chunks"`
-	Hits        uint64 `json:"hits"`
-	Misses      uint64 `json:"misses"`
+	UsedBytes       int64          `json:"used_bytes"`
+	BudgetBytes     int64          `json:"budget_bytes"`
+	Chunks          int            `json:"chunks"`
+	Hits            uint64         `json:"hits"`
+	Misses          uint64         `json:"misses"`
+	ActiveReads     int64          `json:"active_reads"`
+	ReadBytesPerSec int64          `json:"read_bytes_per_sec"`
+	Disk            DiskCacheStats `json:"disk"`
 }
 
-// NewChunkCache 创建一个分片 LRU 缓存。
-func NewChunkCache(api *pan115.CachedClient, chunkSize int64, budgetBytes int64, readAhead int) *ChunkCache {
+// NewChunkCache 创建三级读取分片缓存。
+func NewChunkCache(api provider.Provider, streamClient *http.Client, disk *DiskCache, chunkSize int64, budgetBytes int64, readAhead int) *ChunkCache {
 	if chunkSize < 64<<10 {
 		chunkSize = 4 << 20
 	}
@@ -66,9 +80,13 @@ func NewChunkCache(api *pan115.CachedClient, chunkSize int64, budgetBytes int64,
 	if readAhead < 0 {
 		readAhead = 0
 	}
+	if streamClient == nil {
+		streamClient = &http.Client{Timeout: 0}
+	}
 	return &ChunkCache{
 		api:          api,
-		streamClient: api.Raw().StreamClient(),
+		streamClient: streamClient,
+		disk:         disk,
 		chunkSize:    chunkSize,
 		budgetBytes:  budgetBytes,
 		readAhead:    readAhead,
@@ -78,6 +96,18 @@ func NewChunkCache(api *pan115.CachedClient, chunkSize int64, budgetBytes int64,
 		lastEnd:      make(map[string]int64),
 		prefetchSem:  make(chan struct{}, 4),
 	}
+}
+
+// SetThrottleCheck 注入限频检测函数（限频时暂停后台预读，保障前台播放）。
+func (c *ChunkCache) SetThrottleCheck(fn func() bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.isThrottled = fn
+}
+
+// Disk 返回底层 L2 磁盘缓存实例。
+func (c *ChunkCache) Disk() *DiskCache {
+	return c.disk
 }
 
 // Configure 热更新缓存参数。
@@ -97,11 +127,14 @@ func (c *ChunkCache) Configure(chunkSize, budgetBytes int64, readAhead int) {
 	}
 }
 
-// Clear 清空缓存。
+// Clear 清空 L1 内存与 L2 磁盘缓存。
 func (c *ChunkCache) Clear() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.clearLocked()
+	c.mu.Unlock()
+	if c.disk != nil {
+		c.disk.Clear()
+	}
 }
 
 func (c *ChunkCache) clearLocked() {
@@ -111,17 +144,63 @@ func (c *ChunkCache) clearLocked() {
 	c.usedBytes = 0
 }
 
-// Stats 返回缓存统计信息。
+func (c *ChunkCache) recordReadBytes(n int) {
+	if n <= 0 {
+		return
+	}
+	nowSec := time.Now().Unix()
+	c.speedMu.Lock()
+	defer c.speedMu.Unlock()
+	if c.speedSec == 0 {
+		c.speedSec = nowSec
+	}
+	diff := nowSec - c.speedSec
+	if diff > 0 {
+		if diff >= 5 {
+			c.speedWin = [5]int64{}
+		} else {
+			for i := int64(1); i <= diff; i++ {
+				c.speedWin[(c.speedSec+i)%5] = 0
+			}
+		}
+		c.speedSec = nowSec
+	}
+	c.speedWin[nowSec%5] += int64(n)
+}
+
+func (c *ChunkCache) currentReadSpeed() int64 {
+	nowSec := time.Now().Unix()
+	c.speedMu.Lock()
+	defer c.speedMu.Unlock()
+	if c.speedSec == 0 || nowSec-c.speedSec >= 5 {
+		return 0
+	}
+	var sum int64
+	for i := int64(0); i < 5; i++ {
+		if nowSec-(c.speedSec-i) < 5 {
+			sum += c.speedWin[(nowSec-i+5)%5]
+		}
+	}
+	return sum / 5
+}
+
+// Stats 返回 L1 + L2 + 吞吐统计信息。
 func (c *ChunkCache) Stats() CacheStats {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return CacheStats{
-		UsedBytes:   c.usedBytes,
-		BudgetBytes: c.budgetBytes,
-		Chunks:      c.ll.Len(),
-		Hits:        c.hits,
-		Misses:      c.misses,
+	st := CacheStats{
+		UsedBytes:       c.usedBytes,
+		BudgetBytes:     c.budgetBytes,
+		Chunks:          c.ll.Len(),
+		Hits:            c.hits,
+		Misses:          c.misses,
+		ActiveReads:     c.activeReads.Load(),
+		ReadBytesPerSec: c.currentReadSpeed(),
 	}
+	c.mu.Unlock()
+	if c.disk != nil {
+		st.Disk = c.disk.Stats()
+	}
+	return st
 }
 
 // ReadAt 从 pickCode 对应文件的 offset 位置读取最多 len(dst) 字节。
@@ -135,6 +214,9 @@ func (c *ChunkCache) ReadAt(ctx context.Context, pickCode string, fileSize int64
 	if offset >= fileSize || len(dst) == 0 {
 		return 0, io.EOF
 	}
+	c.activeReads.Add(1)
+	defer c.activeReads.Add(-1)
+
 	remaining := fileSize - offset
 	toRead := int64(len(dst))
 	if toRead > remaining {
@@ -145,8 +227,9 @@ func (c *ChunkCache) ReadAt(ctx context.Context, pickCode string, fileSize int64
 	chunkSize := c.chunkSize
 	readAhead := c.readAhead
 	prevEnd, seen := c.lastEnd[pickCode]
-	sequential := !seen && offset == 0 || (seen && offset >= prevEnd-chunkSize && offset <= prevEnd+chunkSize)
+	sequential := (!seen && offset == 0) || (seen && offset >= prevEnd-chunkSize && offset <= prevEnd+chunkSize)
 	c.lastEnd[pickCode] = offset + toRead
+	throttledFn := c.isThrottled
 	c.mu.Unlock()
 
 	totalRead := 0
@@ -158,6 +241,7 @@ func (c *ChunkCache) ReadAt(ctx context.Context, pickCode string, fileSize int64
 		data, err := c.getChunk(ctx, pickCode, fileSize, idx, chunkSize)
 		if err != nil {
 			if totalRead > 0 {
+				c.recordReadBytes(totalRead)
 				return totalRead, nil
 			}
 			return 0, err
@@ -168,17 +252,20 @@ func (c *ChunkCache) ReadAt(ctx context.Context, pickCode string, fileSize int64
 		n := copy(dst[totalRead:int(toRead)], data[innerOffset:])
 		totalRead += n
 
-		// 仅在顺序读取时触发并发预读，避免随机 Seek 浪费带宽。
+		// 仅在顺序读取且未触发限频退避时触发并发预读。
 		if sequential && readAhead > 0 && idx*chunkSize+int64(len(data)) < fileSize {
-			for ahead := 1; ahead <= readAhead; ahead++ {
-				nextIdx := idx + int64(ahead)
-				if nextIdx*chunkSize >= fileSize {
-					break
+			if throttledFn == nil || !throttledFn() {
+				for ahead := 1; ahead <= readAhead; ahead++ {
+					nextIdx := idx + int64(ahead)
+					if nextIdx*chunkSize >= fileSize {
+						break
+					}
+					c.prefetch(pickCode, fileSize, nextIdx, chunkSize)
 				}
-				c.prefetch(pickCode, fileSize, nextIdx, chunkSize)
 			}
 		}
 	}
+	c.recordReadBytes(totalRead)
 	return totalRead, nil
 }
 
@@ -199,16 +286,25 @@ func (c *ChunkCache) prefetch(pickCode string, fileSize, idx, chunkSize int64) {
 	case c.prefetchSem <- struct{}{}:
 		go func() {
 			defer func() { <-c.prefetchSem }()
-			_, _ = c.getChunk(context.Background(), pickCode, fileSize, idx, chunkSize)
+			bgCtx := provider.WithPriority(context.Background(), provider.PriorityLow)
+			_, _ = c.getChunk(bgCtx, pickCode, fileSize, idx, chunkSize)
 		}()
 	default:
-		// 预读通道已满，避免挤占前台读取带宽。
 	}
+}
+
+func isHeadOrTailChunk(fileSize, idx, chunkSize int64) bool {
+	if idx == 0 {
+		return true
+	}
+	return (idx+1)*chunkSize >= fileSize
 }
 
 func (c *ChunkCache) getChunk(ctx context.Context, pickCode string, fileSize, idx, chunkSize int64) ([]byte, error) {
 	key := chunkKey{pickCode: pickCode, index: idx}
+	pinned := isHeadOrTailChunk(fileSize, idx, chunkSize)
 
+	// 1. 查询 L1 内存缓存
 	c.mu.Lock()
 	if elem, ok := c.items[key]; ok {
 		c.ll.MoveToFront(elem)
@@ -231,13 +327,26 @@ func (c *ChunkCache) getChunk(ctx context.Context, pickCode string, fileSize, id
 	c.misses++
 	c.mu.Unlock()
 
-	start := idx * chunkSize
-	end := start + chunkSize - 1
-	if end >= fileSize {
-		end = fileSize - 1
+	// 2. 查询 L2 磁盘缓存（头尾常驻块重启后依然秒命中）
+	var data []byte
+	var err error
+	fromDisk := false
+	if c.disk != nil {
+		if diskData, ok := c.disk.Get(pickCode, idx, pinned); ok {
+			data = diskData
+			fromDisk = true
+		}
 	}
 
-	data, err := c.fetchRangeWithRetry(ctx, pickCode, start, end)
+	// 3. 回源 L3 远端 Range
+	if !fromDisk {
+		start := idx * chunkSize
+		end := start + chunkSize - 1
+		if end >= fileSize {
+			end = fileSize - 1
+		}
+		data, err = c.fetchRangeWithRetry(ctx, pickCode, start, end)
+	}
 
 	c.mu.Lock()
 	delete(c.inflight, key)
@@ -252,6 +361,9 @@ func (c *ChunkCache) getChunk(ctx context.Context, pickCode string, fileSize, id
 	}
 	c.mu.Unlock()
 
+	if !fromDisk && err == nil && len(data) > 0 && c.disk != nil {
+		go c.disk.Put(pickCode, idx, data, pinned)
+	}
 	return data, err
 }
 
@@ -279,14 +391,13 @@ func (c *ChunkCache) fetchRangeWithRetry(ctx context.Context, pickCode string, s
 		if err == nil {
 			return data, nil
 		}
-		// 直链过期/失效（403/410）时清空缓存并重试一次。
 		if attempt == 0 && (status == http.StatusForbidden || status == http.StatusGone) {
 			c.api.InvalidateURL(pickCode)
 			continue
 		}
 		return nil, err
 	}
-	return nil, errors.New("读取 115 文件分片失败")
+	return nil, errors.New("读取远端文件分片失败")
 }
 
 func (c *ChunkCache) fetchRange(ctx context.Context, dlURL string, start, end int64) ([]byte, int, error) {
@@ -305,7 +416,7 @@ func (c *ChunkCache) fetchRange(ctx context.Context, dlURL string, start, end in
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode, fmt.Errorf("115 直链返回 HTTP %d", resp.StatusCode)
+		return nil, resp.StatusCode, fmt.Errorf("远端直链返回 HTTP %d", resp.StatusCode)
 	}
 	expect := end - start + 1
 	data, err := io.ReadAll(io.LimitReader(resp.Body, expect))

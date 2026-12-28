@@ -37,6 +37,11 @@ func TestWebDAVServer_PropfindRangeAndReadOnly(t *testing.T) {
 				"state":    true,
 				"file_url": srvURL + "/blob",
 			})
+		case "/files/add":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"cid":   "999",
+			})
 		case "/blob":
 			var start, end int64
 			_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
@@ -53,8 +58,9 @@ func TestWebDAVServer_PropfindRangeAndReadOnly(t *testing.T) {
 	raw := pan115.NewClient("UID=1", 0)
 	raw.SetBaseURL(mock115.URL)
 	cc := pan115.NewCachedClient(raw, time.Minute, time.Hour)
-	v := vfs.New(cc, "0", vfs.NewChunkCache(cc, 64<<10, 8<<20, 0))
-	dav := New(v, "/dav", "admin", "secret")
+	chunks := vfs.NewChunkCache(cc, raw.StreamClient(), nil, 64<<10, 8<<20, 0)
+	v := vfs.New(cc, "0", chunks, true)
+	dav := New(v, nil, "/dav", "admin", "secret", true)
 
 	// 未带认证应返回 401
 	req := httptest.NewRequest("PROPFIND", "/dav/", nil)
@@ -90,12 +96,22 @@ func TestWebDAVServer_PropfindRangeAndReadOnly(t *testing.T) {
 		t.Fatalf("expected '115', got %q", rec.Body.String())
 	}
 
-	// PUT 写入应被只读策略拒绝
-	req = httptest.NewRequest(http.MethodPut, "/dav/demo.txt", strings.NewReader("x"))
+	// 只读模式下 MKCOL 应返回 405
+	req = httptest.NewRequest("MKCOL", "/dav/newdir", nil)
 	req.SetBasicAuth("admin", "secret")
 	rec = httptest.NewRecorder()
 	dav.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("expected 405 on PUT, got %d", rec.Code)
+		t.Fatalf("expected 405 on MKCOL in RO mode, got %d", rec.Code)
+	}
+
+	// 关闭只读锁后 MKCOL 应返回 201
+	dav.SetReadOnly(false)
+	req = httptest.NewRequest("MKCOL", "/dav/newdir", nil)
+	req.SetBasicAuth("admin", "secret")
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on MKCOL in RW mode, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

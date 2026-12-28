@@ -4,7 +4,11 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/Acefake/115-mount/internal/provider"
 )
+
+var _ provider.Provider = (*CachedClient)(nil)
 
 type dirCacheItem struct {
 	entries    []Entry
@@ -24,10 +28,7 @@ type dirInflight struct {
 	err     error
 }
 
-// CachedClient 为 Client 增加：
-// - singleflight 并发合并（避免多路 stat/readdir 重复打 115 API）
-// - SWR（Stale-While-Revalidate）：过期但仍在宽限期内时先 0ms 返回旧值并后台刷新
-// - downloadUrl 缓存与失效重试
+// CachedClient 实现 provider.Provider，提供 singleflight、SWR 后台刷新与写后精准失效。
 type CachedClient struct {
 	client     *Client
 	mu         sync.RWMutex
@@ -146,7 +147,7 @@ func (cc *CachedClient) ListDir(ctx context.Context, cid string) ([]Entry, error
 }
 
 func (cc *CachedClient) refreshDirAsync(cid string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(provider.WithPriority(context.Background(), provider.PriorityLow), 20*time.Second)
 	defer cancel()
 	entries, err := cc.client.ListDir(ctx, cid)
 
@@ -196,15 +197,75 @@ func (cc *CachedClient) InvalidateURL(pickCode string) {
 	delete(cc.urls, pickCode)
 }
 
-// Clear 清空所有目录和直链缓存。
-func (cc *CachedClient) Clear() {
+// InvalidateDir 在写操作后失效指定目录缓存。
+func (cc *CachedClient) InvalidateDir(cid string) {
+	if cid == "" {
+		cid = "0"
+	}
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	delete(cc.dirs, cid)
+}
+
+// Space 查询存储空间。
+func (cc *CachedClient) Space(ctx context.Context) (SpaceInfo, error) {
+	return cc.client.Space(ctx)
+}
+
+// Mkdir 新建文件夹并失效父目录缓存。
+func (cc *CachedClient) Mkdir(ctx context.Context, parentID, name string) (string, error) {
+	cid, err := cc.client.Mkdir(ctx, parentID, name)
+	if err == nil {
+		cc.InvalidateDir(parentID)
+	}
+	return cid, err
+}
+
+// Rename 重命名条目并清空相关目录缓存。
+func (cc *CachedClient) Rename(ctx context.Context, entryID, newName string) error {
+	if err := cc.client.Rename(ctx, entryID, newName); err != nil {
+		return err
+	}
+	cc.mu.Lock()
+	clear(cc.dirs)
+	cc.mu.Unlock()
+	return nil
+}
+
+// Move 移动条目并清空相关目录缓存。
+func (cc *CachedClient) Move(ctx context.Context, entryID, targetParentID string) error {
+	if err := cc.client.Move(ctx, entryID, targetParentID); err != nil {
+		return err
+	}
+	cc.mu.Lock()
+	clear(cc.dirs)
+	cc.mu.Unlock()
+	return nil
+}
+
+// Delete 将条目移入回收站并失效父目录缓存。
+func (cc *CachedClient) Delete(ctx context.Context, parentID, entryID string) error {
+	if err := cc.client.Delete(ctx, parentID, entryID); err != nil {
+		return err
+	}
+	cc.InvalidateDir(parentID)
+	return nil
+}
+
+// ClearCache 清空所有目录和直链缓存。
+func (cc *CachedClient) ClearCache() {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	clear(cc.dirs)
 	clear(cc.urls)
 }
 
-// Stats 返回当前缓存条目数与命中指标。
+// Clear 兼容旧调用名。
+func (cc *CachedClient) Clear() {
+	cc.ClearCache()
+}
+
+// Stats 返回当前缓存条目数。
 func (cc *CachedClient) Stats() (dirCount, urlCount int) {
 	cc.mu.RLock()
 	defer cc.mu.RUnlock()

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Acefake/115-mount/internal/provider"
 )
 
 const (
@@ -25,27 +27,26 @@ const (
 // ErrAuthRequired 表示会话缺失或已过期，需要重新登录。
 var ErrAuthRequired = errors.New("115 登录会话已过期或未登录")
 
-// Entry 表示 115 网盘里的一个文件或文件夹。
-type Entry struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Size     int64     `json:"size"`
-	IsDir    bool      `json:"is_dir"`
-	PickCode string    `json:"pick_code,omitempty"`
-	ModTime  time.Time `json:"mod_time"`
-}
+// ErrRateLimited 表示 115 触发风控或限频。
+var ErrRateLimited = errors.New("115 请求频率受限，已自动退避")
 
-// SpaceInfo 表示网盘总空间与剩余空间（字节）。
-type SpaceInfo struct {
-	Total  int64 `json:"total"`
-	Remain int64 `json:"remain"`
-}
+// Entry 与 SpaceInfo 复用统一 provider 类型。
+type Entry = provider.Entry
+type SpaceInfo = provider.SpaceInfo
 
 // Session 表示已登录的 115 会话。
 type Session struct {
 	Cookie   string `json:"cookie"`
 	UserID   string `json:"user_id"`
 	UserName string `json:"user_name"`
+}
+
+// ThrottleStatus 暴露给管理页的限流与风控退避状态。
+type ThrottleStatus struct {
+	BackoffUntil time.Time `json:"backoff_until,omitempty"`
+	Active       bool      `json:"active"`
+	Reason       string    `json:"reason,omitempty"`
+	Strikes      int       `json:"strikes"`
 }
 
 // APIError 表示 115 业务错误。
@@ -61,7 +62,7 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("115 接口错误: %s", e.Message)
 }
 
-// Client 封装 115 webapi.115.com 只读请求，内置最小请求间隔限流。
+// Client 封装 115 webapi.115.com 请求，内置优先级调度与风控指数退避。
 type Client struct {
 	httpClient *http.Client
 	baseURL    string
@@ -69,9 +70,13 @@ type Client struct {
 	cookie     string
 	secrets    []string
 	userAgent  string
-	minGap     time.Duration
-	rateMu     sync.Mutex
-	lastReqAt  time.Time
+
+	rateMu       sync.Mutex
+	minGap       time.Duration
+	lastReqAt    time.Time
+	backoffUntil time.Time
+	strikes      int
+	lastReason   string
 }
 
 // NewClient 创建一个 115 客户端。
@@ -126,10 +131,30 @@ func (c *Client) SetMinGap(d time.Duration) {
 	c.minGap = d
 }
 
-// HTTPClient 返回用于下载直链流的 HTTP 客户端（不带 Cookie）。
+// ThrottleStatus 返回当前风控退避状态。
+func (c *Client) ThrottleStatus() ThrottleStatus {
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	active := time.Now().Before(c.backoffUntil)
+	return ThrottleStatus{
+		BackoffUntil: c.backoffUntil,
+		Active:       active,
+		Reason:       c.lastReason,
+		Strikes:      c.strikes,
+	}
+}
+
+// IsThrottled 返回当前是否处于限频退避期（供后台预读主动让路）。
+func (c *Client) IsThrottled() bool {
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	return time.Now().Before(c.backoffUntil)
+}
+
+// StreamClient 返回用于下载直链流的高吞吐 HTTP 客户端（不带 Cookie）。
 func (c *Client) StreamClient() *http.Client {
 	return &http.Client{
-		Timeout: 0, // 流式大文件读取不设总超时，由 context 控制取消
+		Timeout: 0,
 		Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			ForceAttemptHTTP2:     true,
@@ -144,8 +169,35 @@ func (c *Client) StreamClient() *http.Client {
 }
 
 func (c *Client) waitRateLimit(ctx context.Context) error {
+	prio := provider.PriorityFromContext(ctx)
+
 	c.rateMu.Lock()
+	now := time.Now()
+	if now.Before(c.backoffUntil) {
+		if prio == provider.PriorityLow {
+			c.rateMu.Unlock()
+			return ErrRateLimited
+		}
+		wait := time.Until(c.backoffUntil)
+		c.rateMu.Unlock()
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+		c.rateMu.Lock()
+	}
+
 	gap := c.minGap
+	// 前台高优先级（播放取直链）放宽一半间隔，低优先级（扫库/预读）拉长间隔让路。
+	if prio == provider.PriorityHigh && gap > 0 {
+		gap = gap / 2
+	} else if prio == provider.PriorityLow && gap > 0 {
+		gap = gap * 2
+	}
+
 	if gap <= 0 {
 		c.lastReqAt = time.Now()
 		c.rateMu.Unlock()
@@ -172,7 +224,30 @@ func (c *Client) waitRateLimit(ctx context.Context) error {
 	}
 }
 
-func (c *Client) getJSON(ctx context.Context, path string) (map[string]any, error) {
+func (c *Client) recordSuccess() {
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	if c.strikes > 0 {
+		c.strikes = 0
+		c.lastReason = ""
+	}
+}
+
+func (c *Client) recordRateLimit(reason string) {
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	c.strikes++
+	shift := c.strikes - 1
+	if shift > 5 {
+		shift = 5
+	}
+	// 指数退避：5s, 10s, 20s, 40s, 80s, 160s
+	backoff := (5 * time.Second) << shift
+	c.backoffUntil = time.Now().Add(backoff)
+	c.lastReason = reason
+}
+
+func (c *Client) doRequest(ctx context.Context, method, path string, form url.Values) (map[string]any, error) {
 	c.mu.RLock()
 	cookie := c.cookie
 	base := c.baseURL
@@ -187,7 +262,11 @@ func (c *Client) getJSON(ctx context.Context, path string) (map[string]any, erro
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+	var bodyReader io.Reader
+	if form != nil {
+		bodyReader = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +274,9 @@ func (c *Client) getJSON(ctx context.Context, path string) (map[string]any, erro
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Referer", DefaultRef)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -205,6 +287,10 @@ func (c *Client) getJSON(ctx context.Context, path string) (map[string]any, erro
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.recordRateLimit("HTTP 429 请求过于频繁")
+		return nil, ErrRateLimited
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, ErrAuthRequired
@@ -218,6 +304,7 @@ func (c *Client) getJSON(ctx context.Context, path string) (map[string]any, erro
 		return nil, fmt.Errorf("解析 115 响应失败: %w", err)
 	}
 	if isTruthyState(raw["state"]) {
+		c.recordSuccess()
 		return raw, nil
 	}
 
@@ -232,6 +319,10 @@ func (c *Client) getJSON(ctx context.Context, path string) (map[string]any, erro
 		return nil, ErrAuthRequired
 	}
 	msg := firstNonEmpty(asString(raw["error"]), asString(raw["msg"]), asString(raw["message"]), "请求失败")
+	if errno == 911 || strings.Contains(msg, "验证") || strings.Contains(msg, "频繁") {
+		c.recordRateLimit(fmt.Sprintf("115 风控/限频 (%d): %s", errno, msg))
+		return nil, ErrRateLimited
+	}
 	for _, s := range secrets {
 		if strings.Contains(msg, s) {
 			msg = "请求失败（敏感信息已隐藏）"
@@ -239,6 +330,14 @@ func (c *Client) getJSON(ctx context.Context, path string) (map[string]any, erro
 		}
 	}
 	return nil, &APIError{Errno: errno, Message: msg}
+}
+
+func (c *Client) getJSON(ctx context.Context, path string) (map[string]any, error) {
+	return c.doRequest(ctx, http.MethodGet, path, nil)
+}
+
+func (c *Client) postForm(ctx context.Context, path string, form url.Values) (map[string]any, error) {
+	return c.doRequest(ctx, http.MethodPost, path, form)
 }
 
 // ListDir 完整列出文件夹 cid 下的所有条目（自动分页）。
@@ -313,11 +412,12 @@ func (c *Client) ListDir(ctx context.Context, cid string) ([]Entry, error) {
 	return nil, errors.New("115 目录条目过多，超出分页上限")
 }
 
-// DownloadURL 根据 pickCode 获取临时下载/播放直链。
+// DownloadURL 根据 pickCode 获取临时下载/播放直链（默认使用高优先级调度）。
 func (c *Client) DownloadURL(ctx context.Context, pickCode string) (string, error) {
 	if pickCode == "" {
 		return "", errors.New("文件缺少 pickCode，无法获取播放直链")
 	}
+	ctx = provider.WithPriority(ctx, provider.PriorityHigh)
 	q := url.Values{"pickcode": {pickCode}}
 	res, err := c.getJSON(ctx, "/files/download?"+q.Encode())
 	if err != nil {
@@ -344,6 +444,153 @@ func (c *Client) Space(ctx context.Context) (SpaceInfo, error) {
 		Total:  toInt64(totalObj["size"]),
 		Remain: toInt64(remainObj["size"]),
 	}, nil
+}
+
+// Mkdir 在 parentCID 下新建子文件夹，返回新文件夹 CID。
+func (c *Client) Mkdir(ctx context.Context, parentCID, name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if parentCID == "" {
+		parentCID = "0"
+	}
+	if name == "" || strings.ContainsAny(name, `/\`) {
+		return "", errors.New("文件夹名称不合法")
+	}
+	res, err := c.postForm(ctx, "/files/add", url.Values{
+		"pid":   {parentCID},
+		"cname": {name},
+	})
+	if err != nil {
+		return "", err
+	}
+	cid := firstNonEmpty(asString(res["cid"]), asString(res["file_id"]))
+	if cid == "" {
+		return "", errors.New("115 未返回新建文件夹 ID")
+	}
+	return cid, nil
+}
+
+// Rename 重命名单个文件或文件夹。
+func (c *Client) Rename(ctx context.Context, entryID, newName string) error {
+	newName = strings.TrimSpace(newName)
+	if entryID == "" || newName == "" || strings.ContainsAny(newName, `/\`) {
+		return errors.New("重命名参数不合法")
+	}
+	_, err := c.postForm(ctx, "/files/batch_rename", url.Values{
+		fmt.Sprintf("files_new_name[%s]", entryID): {newName},
+	})
+	return err
+}
+
+// Move 将文件或文件夹移动到目标文件夹 targetCID。
+func (c *Client) Move(ctx context.Context, entryID, targetCID string) error {
+	if entryID == "" || targetCID == "" {
+		return errors.New("移动参数不合法")
+	}
+	_, err := c.postForm(ctx, "/files/move", url.Values{
+		"pid":    {targetCID},
+		"fid[0]": {entryID},
+	})
+	return err
+}
+
+// Delete 将文件或文件夹移入 115 回收站（不永久删除，降低误操作风险）。
+func (c *Client) Delete(ctx context.Context, parentCID, entryID string) error {
+	if parentCID == "" || entryID == "" {
+		return errors.New("删除参数不合法")
+	}
+	_, err := c.postForm(ctx, "/rb/delete", url.Values{
+		"pid":         {parentCID},
+		"fid[0]":      {entryID},
+		"ignore_warn": {"1"},
+	})
+	return err
+}
+
+// UploadInfo 获取 115 上传凭据（user_id / userkey），用于秒传初始化。
+func (c *Client) UploadInfo(ctx context.Context) (userID, userKey string, err error) {
+	c.mu.RLock()
+	cookie := c.cookie
+	ua := c.userAgent
+	c.mu.RUnlock()
+	if cookie == "" {
+		return "", "", ErrAuthRequired
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://proapi.115.com/app/uploadinfo", nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Referer", DefaultRef)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", "", err
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return "", "", err
+	}
+	userID = asString(raw["user_id"])
+	userKey = asString(raw["userkey"])
+	if userID == "" || userKey == "" {
+		return "", "", errors.New("获取 115 上传凭据失败")
+	}
+	return userID, userKey, nil
+}
+
+// TryRapidUpload 尝试按 SHA1 走 115 秒传（返回 true 表示秒传成功，false 表示需常规上传）。
+func (c *Client) TryRapidUpload(ctx context.Context, parentCID, fileName string, fileSize int64, sha1Hex string) (bool, error) {
+	userID, _, err := c.UploadInfo(ctx)
+	if err != nil {
+		return false, err
+	}
+	if parentCID == "" {
+		parentCID = "0"
+	}
+	form := url.Values{
+		"userid":   {userID},
+		"filename": {fileName},
+		"filesize": {strconv.FormatInt(fileSize, 10)},
+		"target":   {"U_1_" + parentCID},
+		"fileid":   {strings.ToUpper(sha1Hex)},
+	}
+	c.mu.RLock()
+	cookie := c.cookie
+	ua := c.userAgent
+	c.mu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://uplb.115.com/3.0/sampleinitupload.php", strings.NewReader(form.Encode()))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Referer", DefaultRef)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return false, err
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return false, err
+	}
+	// status=2 表示秒传命中
+	if toInt(raw["status"]) == 2 {
+		return true, nil
+	}
+	return false, nil
 }
 
 func isTruthyState(v any) bool {

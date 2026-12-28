@@ -51,7 +51,7 @@ type Status struct {
 	Error          string    `json:"error,omitempty"`
 }
 
-// Updater 管理基于 GitHub Releases 的自动检查、SHA-256 校验和原地替换重启。
+// Updater 管理基于 GitHub Releases 的自动检查、SHA-256 校验、镜像回退下载和原地替换重启。
 type Updater struct {
 	repo           string
 	apiBase        string
@@ -59,9 +59,10 @@ type Updater struct {
 	httpClient     *http.Client
 	beforeRestart  func()
 
-	mu     sync.RWMutex
-	status Status
-	onEvt  func(Status)
+	mu      sync.RWMutex
+	mirrors []string
+	status  Status
+	onEvt   func(Status)
 }
 
 // New 创建自动更新器。
@@ -75,6 +76,7 @@ func New(currentVersion, repo string, beforeRestart func()) *Updater {
 		currentVersion: normalizeVersion(currentVersion),
 		httpClient:     &http.Client{Timeout: 30 * time.Second},
 		beforeRestart:  beforeRestart,
+		mirrors:        []string{""},
 		status: Status{
 			State:          StateIdle,
 			CurrentVersion: normalizeVersion(currentVersion),
@@ -83,6 +85,36 @@ func New(currentVersion, repo string, beforeRestart func()) *Updater {
 	// 清理上次更新遗留的 .old 文件（Windows 场景）。
 	u.cleanupOldBinary()
 	return u
+}
+
+// SetMirrors 设置更新包下载镜像前缀候选列表（空串表示直连 GitHub）。
+func (u *Updater) SetMirrors(mirrors []string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(mirrors) == 0 {
+		u.mirrors = []string{""}
+		return
+	}
+	u.mirrors = append([]string(nil), mirrors...)
+}
+
+func (u *Updater) mirrorCandidates(rawURL string) []string {
+	u.mu.RLock()
+	mirrors := append([]string(nil), u.mirrors...)
+	u.mu.RUnlock()
+	if len(mirrors) == 0 {
+		return []string{rawURL}
+	}
+	out := make([]string, 0, len(mirrors))
+	for _, m := range mirrors {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			out = append(out, rawURL)
+		} else {
+			out = append(out, strings.TrimRight(m, "/")+"/"+rawURL)
+		}
+	}
+	return out
 }
 
 // SetAPIBase 仅用于测试覆盖 GitHub API 地址。
@@ -330,6 +362,18 @@ func (u *Updater) Apply(ctx context.Context) error {
 }
 
 func (u *Updater) fetchExpectedHash(ctx context.Context, checksumURL, assetName string) (string, error) {
+	var lastErr error
+	for _, candidate := range u.mirrorCandidates(checksumURL) {
+		hash, err := u.fetchExpectedHashOnce(ctx, candidate, assetName)
+		if err == nil {
+			return hash, nil
+		}
+		lastErr = err
+	}
+	return "", lastErr
+}
+
+func (u *Updater) fetchExpectedHashOnce(ctx context.Context, checksumURL, assetName string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumURL, nil)
 	if err != nil {
 		return "", err
@@ -354,6 +398,19 @@ func (u *Updater) fetchExpectedHash(ctx context.Context, checksumURL, assetName 
 }
 
 func (u *Updater) downloadToFile(ctx context.Context, downloadURL, dstPath string) (string, error) {
+	var lastErr error
+	for _, candidate := range u.mirrorCandidates(downloadURL) {
+		hash, err := u.downloadToFileOnce(ctx, candidate, dstPath)
+		if err == nil {
+			return hash, nil
+		}
+		lastErr = err
+		_ = os.Remove(dstPath)
+	}
+	return "", lastErr
+}
+
+func (u *Updater) downloadToFileOnce(ctx context.Context, downloadURL, dstPath string) (string, error) {
 	dlClient := &http.Client{Timeout: 10 * time.Minute}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {

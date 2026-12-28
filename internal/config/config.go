@@ -10,23 +10,69 @@ import (
 	"sync"
 )
 
-// Config 保存 115-mount 的运行配置与持久化会话。
+// MountConfig 描述一个本地挂载点配置（支持多挂载点与独立只读锁）。
+type MountConfig struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	RootCID    string `json:"root_cid"`
+	MountPoint string `json:"mount_point"`
+	ReadOnly   bool   `json:"read_only"`
+	AutoMount  bool   `json:"auto_mount"`
+}
+
+// WebhookConfig 描述媒体库变更通知目标（支持影盒 / Emby / Jellyfin / 通用）。
+type WebhookConfig struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Type      string `json:"type"` // yingbox | emby | jellyfin | generic
+	URL       string `json:"url"`
+	Token     string `json:"token,omitempty"`
+	RootCID   string `json:"root_cid"`
+	MountRoot string `json:"mount_root,omitempty"`
+	Enabled   bool   `json:"enabled"`
+}
+
+// StrmConfig 描述一个 115 → 本地 STRM 镜像同步任务。
+type StrmConfig struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	RootCID    string `json:"root_cid"`
+	OutputDir  string `json:"output_dir"`
+	BaseURL    string `json:"base_url,omitempty"`
+	CleanOrph  bool   `json:"clean_orphans"`
+	IntervalM  int    `json:"interval_minutes"`
+	Enabled    bool   `json:"enabled"`
+}
+
+// Config 保存 115-mount 的完整配置与持久化会话。
 type Config struct {
 	ListenAddr    string `json:"listen_addr"`
 	WebDAVPath    string `json:"webdav_path"`
 	WebDAVUser    string `json:"webdav_user"`
 	WebDAVPass    string `json:"webdav_pass"`
+	WebDAVReadOnly bool  `json:"webdav_read_only"`
 	AdminToken    string `json:"admin_token"`
 	RootCID       string `json:"root_cid"`
 	MountPoint    string `json:"mount_point"`
 	MountAuto     bool   `json:"mount_auto"`
+	ReadOnly      bool   `json:"read_only"`
 	QRApp         string `json:"qr_app"`
 	DirCacheTTL   int    `json:"dir_cache_ttl_sec"`
 	URLCacheTTL   int    `json:"url_cache_ttl_sec"`
 	ChunkSizeKB   int    `json:"chunk_size_kb"`
 	CacheBudgetMB int    `json:"cache_budget_mb"`
+	DiskCacheDir  string `json:"disk_cache_dir"`
+	DiskCacheMB   int    `json:"disk_cache_mb"`
 	ReadAhead     int    `json:"read_ahead_chunks"`
 	MinReqGapMS   int    `json:"min_request_gap_ms"`
+
+	// 自动更新镜像前缀候选（空串表示直连 GitHub）
+	UpdateMirrors []string `json:"update_mirrors,omitempty"`
+
+	// 多挂载点、媒体库 Webhook 与 STRM 任务
+	Mounts    []MountConfig   `json:"mounts,omitempty"`
+	Webhooks  []WebhookConfig `json:"webhooks,omitempty"`
+	StrmTasks []StrmConfig    `json:"strm_tasks,omitempty"`
 
 	// Session 信息，文件以 0600 权限落盘。
 	Cookie   string `json:"cookie,omitempty"`
@@ -34,24 +80,45 @@ type Config struct {
 	UserName string `json:"user_name,omitempty"`
 }
 
-// Default返回推荐的默认配置。
+// DefaultCacheDir 返回默认 L2 磁盘分片缓存目录。
+func DefaultCacheDir() string {
+	if p := os.Getenv("MOUNT115_CACHE_DIR"); p != "" {
+		return p
+	}
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), "115-mount-cache")
+	}
+	return filepath.Join(base, "115-mount", "chunks")
+}
+
+// Default 返回推荐的高性能默认配置。
 func Default() Config {
 	return Config{
-		ListenAddr:    "127.0.0.1:11580",
-		WebDAVPath:    "/dav",
-		WebDAVUser:    "admin",
-		WebDAVPass:    randomHex(12),
-		AdminToken:    randomHex(16),
-		RootCID:       "0",
-		MountPoint:    "",
-		MountAuto:     false,
-		QRApp:         "qandroid",
-		DirCacheTTL:   60,
-		URLCacheTTL:   3600,
-		ChunkSizeKB:   4096, // 4 MB 分片，减少 Range 往返
-		CacheBudgetMB: 256,  // 256 MB 内存 LRU 块缓存
-		ReadAhead:     4,    // 顺序读时并发预读 4 片（16 MB 窗口）
-		MinReqGapMS:   120,  // 最小请求间隔，兼顾吞吐与防风控
+		ListenAddr:     "127.0.0.1:11580",
+		WebDAVPath:     "/dav",
+		WebDAVUser:     "admin",
+		WebDAVPass:     randomHex(12),
+		WebDAVReadOnly: true,
+		AdminToken:     randomHex(16),
+		RootCID:        "0",
+		MountPoint:     "",
+		MountAuto:      false,
+		ReadOnly:       true, // 默认开启防误删只读锁，可按挂载点或全局关闭
+		QRApp:          "qandroid",
+		DirCacheTTL:    60,
+		URLCacheTTL:    3600,
+		ChunkSizeKB:    4096, // 4 MB 分片
+		CacheBudgetMB:  256,  // L1 内存 256 MB LRU
+		DiskCacheDir:   DefaultCacheDir(),
+		DiskCacheMB:    10240, // L2 磁盘 10 GB LRU（含头尾常驻）
+		ReadAhead:      4,     // 顺序读 4 路并发预读（16 MB 窗口）
+		MinReqGapMS:    120,
+		UpdateMirrors: []string{
+			"",
+			"https://gh-proxy.com/",
+			"https://mirror.ghproxy.com/",
+		},
 	}
 }
 
@@ -130,6 +197,12 @@ func normalize(cfg *Config) {
 	if cfg.CacheBudgetMB < 8 {
 		cfg.CacheBudgetMB = def.CacheBudgetMB
 	}
+	if cfg.DiskCacheDir == "" {
+		cfg.DiskCacheDir = def.DiskCacheDir
+	}
+	if cfg.DiskCacheMB < 0 {
+		cfg.DiskCacheMB = 0
+	}
 	if cfg.ReadAhead < 0 {
 		cfg.ReadAhead = 0
 	}
@@ -142,6 +215,20 @@ func normalize(cfg *Config) {
 	if cfg.AdminToken == "" {
 		cfg.AdminToken = def.AdminToken
 	}
+	if len(cfg.UpdateMirrors) == 0 {
+		cfg.UpdateMirrors = def.UpdateMirrors
+	}
+	// 向后兼容：若旧版只填了 MountPoint 而未建 Mounts 列表，自动同步一条默认挂载项。
+	if len(cfg.Mounts) == 0 && cfg.MountPoint != "" {
+		cfg.Mounts = []MountConfig{{
+			ID:         "default",
+			Name:       "115 网盘",
+			RootCID:    cfg.RootCID,
+			MountPoint: cfg.MountPoint,
+			ReadOnly:   cfg.ReadOnly,
+			AutoMount:  cfg.MountAuto,
+		}}
+	}
 }
 
 func (s *Store) Path() string {
@@ -151,7 +238,12 @@ func (s *Store) Path() string {
 func (s *Store) Get() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	cp := s.cfg
+	cp.Mounts = append([]MountConfig(nil), s.cfg.Mounts...)
+	cp.Webhooks = append([]WebhookConfig(nil), s.cfg.Webhooks...)
+	cp.StrmTasks = append([]StrmConfig(nil), s.cfg.StrmTasks...)
+	cp.UpdateMirrors = append([]string(nil), s.cfg.UpdateMirrors...)
+	return cp
 }
 
 func (s *Store) Update(fn func(*Config)) error {

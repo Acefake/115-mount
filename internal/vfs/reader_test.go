@@ -58,7 +58,8 @@ func TestChunkCache_ReadAtAndExpiredURLRetry(t *testing.T) {
 	raw := pan115.NewClient("UID=1", 0)
 	raw.SetBaseURL(srv.URL)
 	cc := pan115.NewCachedClient(raw, time.Minute, time.Hour)
-	cache := NewChunkCache(cc, 64<<10, 8<<20, 0)
+	disk := NewDiskCache(t.TempDir(), 4<<20)
+	cache := NewChunkCache(cc, raw.StreamClient(), disk, 64<<10, 8<<20, 0)
 
 	buf := make([]byte, 80<<10) // 跨 64KB 分片边界
 	n, err := cache.ReadAt(context.Background(), "pc1", int64(len(payload)), buf, 32<<10)
@@ -75,12 +76,34 @@ func TestChunkCache_ReadAtAndExpiredURLRetry(t *testing.T) {
 		t.Fatalf("expected 1 expired retry and 2 downloadUrl calls, got expired=%d dl=%d", expiredCalls.Load(), dlCalls.Load())
 	}
 
-	// 再次读取同一范围应命中缓存。
+	// 再次读取同一范围应命中 L1 缓存。
 	before := cache.Stats().Hits
 	if _, err := cache.ReadAt(context.Background(), "pc1", int64(len(payload)), buf[:1024], 32<<10); err != nil {
 		t.Fatalf("cached ReadAt failed: %v", err)
 	}
 	if cache.Stats().Hits <= before {
-		t.Fatalf("expected cache hit count to increase")
+		t.Fatalf("expected L1 cache hit count to increase")
+	}
+}
+
+func TestDiskCache_PinnedEvictionOrder(t *testing.T) {
+	dir := t.TempDir()
+	// 上限 200 字节，放入 100B 头块(pin) + 100B 中间块(非pin) + 100B 中间块(非pin)
+	dc := NewDiskCache(dir, 200)
+	head := bytes.Repeat([]byte("H"), 100)
+	mid1 := bytes.Repeat([]byte("A"), 100)
+	mid2 := bytes.Repeat([]byte("B"), 100)
+
+	dc.Put("pc1", 0, head, true)
+	time.Sleep(15 * time.Millisecond)
+	dc.Put("pc1", 1, mid1, false)
+	time.Sleep(15 * time.Millisecond)
+	dc.Put("pc1", 2, mid2, false)
+
+	// 等待异步淘汰完成
+	time.Sleep(100 * time.Millisecond)
+
+	if got, ok := dc.Get("pc1", 0, true); !ok || !bytes.Equal(got, head) {
+		t.Fatalf("expected pinned head chunk to survive eviction")
 	}
 }

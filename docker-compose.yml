@@ -1,0 +1,23 @@
+services:
+  115-mount:
+    build: .
+    container_name: 115-mount
+    restart: unless-stopped
+    # 如需将 115 挂载为宿主机可见目录，保留以下 FUSE 权限与 rshared 传播
+    cap_add:
+      - SYS_ADMIN
+    devices:
+      - /dev/fuse:/dev/fuse
+    security_opt:
+      - apparmor:unconfined
+    ports:
+      - "11580:11580"
+    volumes:
+      - ./data:/data
+      - ./cache:/cache
+      - ./mnt:/mnt/115:rshared
+      - ./strm:/strm
+    environment:
+      - TZ=Asia/Shanghai
+      - MOUNT115_CONFIG=/data/config.json
+      - MOUNT115_CACHE_DIR=/cache

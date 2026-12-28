@@ -10,41 +10,60 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Acefake/115-mount/internal/pan115"
+	"github.com/Acefake/115-mount/internal/provider"
+	"github.com/Acefake/115-mount/internal/upload"
 	"github.com/Acefake/115-mount/internal/vfs"
 )
 
-// Server 提供只读 WebDAV 服务，兼容 macOS Finder、Windows、Infuse、PotPlayer、rclone。
+// Server 提供 WebDAV 服务，支持只读防误删锁及可选读写（MKCOL/MOVE/DELETE/PUT）。
 type Server struct {
-	fs     *vfs.FS
-	prefix string
-	user   string
-	pass   string
+	fs      *vfs.FS
+	uploads *upload.Queue
+	prefix  string
+	mu      sync.RWMutex
+	user    string
+	pass    string
+	ro      bool
 }
 
-// New 创建只读 WebDAV Handler。
-func New(fs *vfs.FS, prefix, user, pass string) *Server {
+// New 创建 WebDAV Handler。
+func New(fs *vfs.FS, uploads *upload.Queue, prefix, user, pass string, readOnly bool) *Server {
 	prefix = "/" + strings.Trim(prefix, "/")
 	if prefix == "/" {
 		prefix = "/dav"
 	}
 	return &Server{
-		fs:     fs,
-		prefix: prefix,
-		user:   user,
-		pass:   pass,
+		fs:      fs,
+		uploads: uploads,
+		prefix:  prefix,
+		user:    user,
+		pass:    pass,
+		ro:      readOnly,
 	}
 }
 
 // SetAuth 更新 WebDAV Basic Auth 凭据。
 func (s *Server) SetAuth(user, pass string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.user = user
 	s.pass = pass
+}
+
+// SetReadOnly 动态切换 WebDAV 只读锁。
+func (s *Server) SetReadOnly(ro bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ro = ro
 }
 
 // Prefix 返回 WebDAV 挂载前缀。
@@ -53,16 +72,25 @@ func (s *Server) Prefix() string {
 }
 
 func (s *Server) checkAuth(r *http.Request) bool {
-	if s.pass == "" {
+	s.mu.RLock()
+	user, pass := s.user, s.pass
+	s.mu.RUnlock()
+	if pass == "" {
 		return true
 	}
 	u, p, ok := r.BasicAuth()
 	if !ok {
 		return false
 	}
-	uOK := s.user == "" || subtle.ConstantTimeCompare([]byte(u), []byte(s.user)) == 1
-	pOK := subtle.ConstantTimeCompare([]byte(p), []byte(s.pass)) == 1
+	uOK := user == "" || subtle.ConstantTimeCompare([]byte(u), []byte(user)) == 1
+	pOK := subtle.ConstantTimeCompare([]byte(p), []byte(pass)) == 1
 	return uOK && pOK
+}
+
+func (s *Server) isReadOnly() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ro
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -72,9 +100,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ro := s.isReadOnly()
 	w.Header().Set("DAV", "1, 2")
 	w.Header().Set("MS-Author-Via", "DAV")
-	w.Header().Set("Allow", "OPTIONS, PROPFIND, GET, HEAD")
+	if ro {
+		w.Header().Set("Allow", "OPTIONS, PROPFIND, GET, HEAD")
+	} else {
+		w.Header().Set("Allow", "OPTIONS, PROPFIND, GET, HEAD, MKCOL, MOVE, DELETE, PUT")
+	}
 
 	rel := strings.TrimPrefix(r.URL.Path, s.prefix)
 	if rel == "" {
@@ -92,9 +125,103 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handlePropfind(w, r, rel)
 	case http.MethodGet, http.MethodHead:
 		s.handleGet(w, r, rel)
+	case "MKCOL":
+		if ro {
+			http.Error(w, "115-mount WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleMkcol(w, r, rel)
+	case "MOVE":
+		if ro {
+			http.Error(w, "115-mount WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleMove(w, r, rel)
+	case http.MethodDelete:
+		if ro {
+			http.Error(w, "115-mount WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleDelete(w, r, rel)
+	case http.MethodPut:
+		if ro {
+			http.Error(w, "115-mount WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handlePut(w, r, rel)
 	default:
-		http.Error(w, "115-mount 当前为只读模式", http.StatusMethodNotAllowed)
+		http.Error(w, "不支持的 WebDAV 方法", http.StatusMethodNotAllowed)
 	}
+}
+
+func (s *Server) writableFS() *vfs.FS {
+	return s.fs.CloneForMount(s.fs.RootCID(), false)
+}
+
+func (s *Server) handleMkcol(w http.ResponseWriter, r *http.Request, rel string) {
+	if _, err := s.writableFS().Mkdir(r.Context(), rel); err != nil {
+		s.writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (s *Server) handleMove(w http.ResponseWriter, r *http.Request, rel string) {
+	destHeader := strings.TrimSpace(r.Header.Get("Destination"))
+	if destHeader == "" {
+		http.Error(w, "缺少 Destination 请求头", http.StatusBadRequest)
+		return
+	}
+	u, err := url.Parse(destHeader)
+	if err != nil {
+		http.Error(w, "Destination 不合法", http.StatusBadRequest)
+		return
+	}
+	dstRel := strings.TrimPrefix(u.Path, s.prefix)
+	if dstRel == "" {
+		dstRel = "/"
+	}
+	if err := s.writableFS().RenameOrMove(r.Context(), rel, dstRel); err != nil {
+		s.writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, rel string) {
+	if err := s.writableFS().Delete(r.Context(), rel); err != nil {
+		s.writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, rel string) {
+	if s.uploads == nil {
+		http.Error(w, "上传队列未启用", http.StatusMethodNotAllowed)
+		return
+	}
+	parent, err := s.fs.Resolve(r.Context(), path.Dir(rel))
+	if err != nil || !parent.Entry.IsDir {
+		s.writeErr(w, vfs.ErrNotFound)
+		return
+	}
+	tmpDir := filepath.Join(os.TempDir(), "115-mount-staging")
+	_ = os.MkdirAll(tmpDir, 0o700)
+	tmpFile, err := os.CreateTemp(tmpDir, "dav-upload-*")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	n, err := io.Copy(tmpFile, r.Body)
+	_ = tmpFile.Close()
+	if err != nil {
+		_ = os.Remove(tmpFile.Name())
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.uploads.Enqueue(parent.Entry.ID, path.Base(rel), tmpFile.Name(), n)
+	w.WriteHeader(http.StatusCreated)
 }
 
 type multistatus struct {
@@ -166,7 +293,7 @@ func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, rel stri
 	_, _ = w.Write(payload)
 }
 
-func (s *Server) entryResponse(rel string, entry pan115.Entry) davResponse {
+func (s *Server) entryResponse(rel string, entry provider.Entry) davResponse {
 	href := s.prefix + encodeDAVPath(rel)
 	if entry.IsDir && !strings.HasSuffix(href, "/") {
 		href += "/"
@@ -234,10 +361,12 @@ func (s *Server) writeErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, vfs.ErrNotFound):
 		http.Error(w, "Not Found", http.StatusNotFound)
+	case errors.Is(err, vfs.ErrReadOnly):
+		http.Error(w, err.Error(), http.StatusMethodNotAllowed)
 	case errors.Is(err, pan115.ErrAuthRequired):
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 	default:
-		http.Error(w, fmt.Sprintf("115 读取失败: %v", err), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("115 操作失败: %v", err), http.StatusBadGateway)
 	}
 }
 
@@ -256,7 +385,7 @@ func encodeDAVPath(p string) string {
 type vfsReadSeeker struct {
 	ctx    context.Context
 	fs     *vfs.FS
-	entry  pan115.Entry
+	entry  provider.Entry
 	offset int64
 }
 

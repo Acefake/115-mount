@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -15,18 +16,24 @@ import (
 
 	"github.com/Acefake/115-mount/internal/admin"
 	"github.com/Acefake/115-mount/internal/config"
+	"github.com/Acefake/115-mount/internal/diag"
 	"github.com/Acefake/115-mount/internal/mount"
 	"github.com/Acefake/115-mount/internal/pan115"
+	"github.com/Acefake/115-mount/internal/syncer"
 	"github.com/Acefake/115-mount/internal/tray"
 	"github.com/Acefake/115-mount/internal/updater"
+	"github.com/Acefake/115-mount/internal/upload"
 	"github.com/Acefake/115-mount/internal/vfs"
 	"github.com/Acefake/115-mount/internal/webdav"
 )
 
 // version 可通过 -ldflags "-X main.version=x.y.z" 在发版时注入。
-var version = "0.1.0"
+var version = "0.2.0"
 
 func main() {
+	ringLog := diag.NewRingLog(500)
+	log.SetOutput(io.MultiWriter(os.Stderr, ringLog))
+
 	var (
 		cfgPath    = flag.String("config", "", "配置文件路径（默认位于系统用户配置目录）")
 		listenAddr = flag.String("listen", "", "HTTP 监听地址（如 127.0.0.1:11580）")
@@ -68,15 +75,25 @@ func main() {
 		time.Duration(cfg.DirCacheTTL)*time.Second,
 		time.Duration(cfg.URLCacheTTL)*time.Second,
 	)
+	diskCache := vfs.NewDiskCache(cfg.DiskCacheDir, int64(cfg.DiskCacheMB)<<20)
 	chunkCache := vfs.NewChunkCache(
 		cachedClient,
+		rawClient.StreamClient(),
+		diskCache,
 		int64(cfg.ChunkSizeKB)<<10,
 		int64(cfg.CacheBudgetMB)<<20,
 		cfg.ReadAhead,
 	)
-	fs := vfs.New(cachedClient, cfg.RootCID, chunkCache)
-	dav := webdav.New(fs, cfg.WebDAVPath, cfg.WebDAVUser, cfg.WebDAVPass)
-	mounter := mount.NewManager(fs)
+	chunkCache.SetThrottleCheck(rawClient.IsThrottled)
+
+	fs := vfs.New(cachedClient, cfg.RootCID, chunkCache, cfg.ReadOnly)
+	uploads := upload.NewQueue(cachedClient)
+	dav := webdav.New(fs, uploads, cfg.WebDAVPath, cfg.WebDAVUser, cfg.WebDAVPass, cfg.WebDAVReadOnly)
+	mounter := mount.NewManager(fs, uploads)
+	notifier := syncer.NewNotifier(cachedClient)
+	strmGen := syncer.NewStrmGenerator(cachedClient, func() string {
+		return "http://" + store.Get().ListenAddr
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -84,7 +101,7 @@ func main() {
 	var srv *http.Server
 	cleanup := func() {
 		cancel()
-		_ = mounter.Unmount()
+		_ = mounter.UnmountAll()
 		if srv != nil {
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer shutCancel()
@@ -93,9 +110,23 @@ func main() {
 	}
 
 	upd := updater.New(version, updater.DefaultRepo, cleanup)
+	upd.SetMirrors(cfg.UpdateMirrors)
 	upd.StartBackground(ctx, 6*time.Hour)
+	notifier.StartBackground(ctx, func() []config.WebhookConfig { return store.Get().Webhooks }, 5*time.Minute)
 
-	adm := admin.New(version, store, fs, dav, mounter, upd)
+	adm := admin.New(admin.Deps{
+		Version:  version,
+		Store:    store,
+		Pan:      cachedClient,
+		VFS:      fs,
+		DAV:      dav,
+		Mounter:  mounter,
+		Uploads:  uploads,
+		Notifier: notifier,
+		Strm:     strmGen,
+		Updater:  upd,
+		Logs:     ringLog,
+	})
 
 	rootMux := http.NewServeMux()
 	davPrefix := strings.TrimRight(dav.Prefix(), "/")
@@ -108,11 +139,31 @@ func main() {
 		Handler: rootMux,
 	}
 
-	if cfg.Cookie != "" && (cfg.MountAuto || *mountPoint != "") && cfg.MountPoint != "" {
-		if err := mounter.Mount(cfg.MountPoint); err != nil {
-			log.Printf("[mount] 自动挂载失败: %v", err)
-		} else {
-			log.Printf("[mount] 已挂载到本地: %s", cfg.MountPoint)
+	// 启动时自动挂载已勾选 AutoMount 的挂载点（或命令行指定的 -mount）。
+	if cfg.Cookie != "" {
+		mountedAny := false
+		for _, m := range cfg.Mounts {
+			if m.AutoMount && m.MountPoint != "" {
+				if err := mounter.MountSpec(mount.Spec{
+					ID:         m.ID,
+					Name:       m.Name,
+					RootCID:    m.RootCID,
+					MountPoint: m.MountPoint,
+					ReadOnly:   m.ReadOnly,
+				}); err != nil {
+					log.Printf("[mount] 自动挂载 %s (%s) 失败: %v", m.Name, m.MountPoint, err)
+				} else {
+					log.Printf("[mount] 已挂载 %s → %s", m.Name, m.MountPoint)
+					mountedAny = true
+				}
+			}
+		}
+		if !mountedAny && *mountPoint != "" {
+			if err := mounter.Mount(*mountPoint); err != nil {
+				log.Printf("[mount] 自动挂载失败: %v", err)
+			} else {
+				log.Printf("[mount] 已挂载到本地: %s", *mountPoint)
+			}
 		}
 	}
 
