@@ -8,9 +8,14 @@ on:
       tag:
         description: 版本标签（如 v0.1.0）
         required: true
+      from_run_id:
+        description: 可选：直接从已成功的 run ID 拉取产物发布（跳过重新编译）
+        required: false
+        default: ''
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   prepare:
@@ -18,20 +23,25 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      from_run_id: ${{ steps.meta.outputs.from_run_id }}
     steps:
       - id: meta
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG="${{ github.ref_name }}"
+            FROM_RUN=""
           else
             TAG="${{ inputs.tag }}"
+            FROM_RUN="${{ inputs.from_run_id }}"
           fi
           VERSION="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "from_run_id=$FROM_RUN" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
+    if: needs.prepare.outputs.from_run_id == ''
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -109,12 +119,22 @@ jobs:
 
   publish:
     needs: [prepare, build]
+    if: always() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.from_run_id == ''
         with:
           path: release-assets
           merge-multiple: true
+      - name: Download artifacts from previous run
+        if: needs.prepare.outputs.from_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p raw-assets release-assets
+          gh run download "${{ needs.prepare.outputs.from_run_id }}" --repo "${{ github.repository }}" --dir raw-assets
+          find raw-assets -type f -exec mv {} release-assets/ \;
       - name: Generate sha256sum.txt
         working-directory: release-assets
         run: sha256sum * > sha256sum.txt && cat sha256sum.txt
