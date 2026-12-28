@@ -8,42 +8,27 @@ on:
 
 jobs:
   build:
-    name: ${{ matrix.goos }}-${{ matrix.goarch }}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest
+          - name: darwin
+            runner: macos-15
             goos: darwin
-            goarch: arm64
-            cgo: '1'
-            ext: ''
-            ldflags: '-s -w'
-          - runner: macos-latest
-            goos: darwin
-            goarch: amd64
-            cgo: '1'
-            ext: ''
-            ldflags: '-s -w'
-          - runner: windows-latest
+          - name: windows-amd64
+            runner: windows-latest
             goos: windows
             goarch: amd64
-            cgo: '0'
-            ext: '.exe'
-            ldflags: '-s -w -H=windowsgui'
-          - runner: ubuntu-latest
+          - name: linux-amd64
+            runner: ubuntu-latest
             goos: linux
             goarch: amd64
-            cgo: '1'
-            ext: ''
-            ldflags: '-s -w'
-          - runner: ubuntu-24.04-arm
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
             goos: linux
             goarch: arm64
-            cgo: '1'
-            ext: ''
-            ldflags: '-s -w'
 
     steps:
       - uses: actions/checkout@v4
@@ -62,29 +47,37 @@ jobs:
       - name: Test
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: go test -v ./...
-      - name: Build binary
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: ${{ matrix.cgo }}
-        run: |
-          mkdir -p dist
-          go build -trimpath -ldflags="${{ matrix.ldflags }}" -o "dist/115-mount-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./cmd/115-mount
-      - name: Package macOS DMG
+      - name: Build macOS (arm64 + amd64) & DMG
         if: matrix.goos == 'darwin'
         run: |
+          mkdir -p dist
           chmod +x packaging/macos/build-dmg.sh
-          ./packaging/macos/build-dmg.sh "dist/115-mount-darwin-${{ matrix.goarch }}" "0.1.0-dev" "${{ matrix.goarch }}" "dist/115-mount-0.1.0-dev-darwin-${{ matrix.goarch }}.dmg"
-      - name: Package Windows NSIS installer
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/115-mount-darwin-arm64 ./cmd/115-mount
+          ./packaging/macos/build-dmg.sh dist/115-mount-darwin-arm64 "0.1.0-dev" arm64 dist/115-mount-0.1.0-dev-darwin-arm64.dmg
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" go build -trimpath -ldflags="-s -w" -o dist/115-mount-darwin-amd64 ./cmd/115-mount
+          ./packaging/macos/build-dmg.sh dist/115-mount-darwin-amd64 "0.1.0-dev" amd64 dist/115-mount-0.1.0-dev-darwin-amd64.dmg
+      - name: Build Windows & NSIS installer
         if: matrix.goos == 'windows'
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist\115-mount-windows-amd64.exe .\cmd\115-mount
           $nsis = "C:\Program Files (x86)\NSIS\makensis.exe"
-          if (-not (Test-Path $nsis)) {
-            choco install nsis -y
-          }
+          if (-not (Test-Path $nsis)) { choco install nsis -y }
           & $nsis /INPUTCHARSET UTF8 /DVERSION="0.1.0-dev" /DBINARY_PATH="..\..\dist\115-mount-windows-amd64.exe" /DOUT_FILE="..\..\dist\115-mount-0.1.0-dev-windows-amd64-setup.exe" packaging\windows\installer.nsi
+      - name: Build Linux
+        if: matrix.goos == 'linux'
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '1'
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w" -o "dist/115-mount-linux-${{ matrix.goarch }}" ./cmd/115-mount
       - uses: actions/upload-artifact@v4
         with:
-          name: 115-mount-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: 115-mount-${{ matrix.name }}
           path: dist/*
