@@ -124,6 +124,7 @@ jobs:
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           gh release create "$TAG" release-assets/* \
+            --repo "${{ github.repository }}" \
             --title "115-mount ${TAG}" \
             --generate-notes \
             --latest
