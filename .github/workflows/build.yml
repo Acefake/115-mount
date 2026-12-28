@@ -57,8 +57,8 @@ jobs:
         if: matrix.goos == 'darwin'
         run: |
           sudo mkdir -p /usr/local/include/fuse
-          git clone --depth 1 --branch fuse-2.9.9 https://github.com/libfuse/libfuse.git /tmp/libfuse
-          sudo cp /tmp/libfuse/include/*.h /usr/local/include/fuse/
+          git clone --depth 1 https://github.com/osxfuse/fuse.git /tmp/osxfuse
+          sudo cp /tmp/osxfuse/include/*.h /usr/local/include/fuse/
       - name: Test
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: go test -v ./...
