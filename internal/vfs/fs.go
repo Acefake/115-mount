@@ -3,7 +3,9 @@ package vfs
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
+	"os"
 	"path"
 	"strings"
 	"sync"
@@ -26,10 +28,11 @@ type Node struct {
 	IsRoot    bool
 }
 
-// FS 是构建在统一 Provider 与二级分片缓存之上的虚拟文件系统，支持按挂载点独立只读锁。
+// FS 是构建在统一 Provider、二级分片缓存与本地写回暂存视图之上的虚拟文件系统，支持按挂载点独立只读锁。
 type FS struct {
 	api      provider.Provider
 	chunks   *ChunkCache
+	staging  *StagingStore
 	mu       sync.RWMutex
 	root     string
 	readOnly bool
@@ -48,7 +51,21 @@ func New(api provider.Provider, rootCID string, chunks *ChunkCache, readOnly boo
 	}
 }
 
-// CloneForMount 为某个多挂载点创建独立根 CID 和只读锁的视图，共享同一份缓存。
+// SetStaging 绑定共享的本地高速写回暂存视图。
+func (f *FS) SetStaging(s *StagingStore) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.staging = s
+}
+
+// Staging 返回底层共享的本地写回暂存视图。
+func (f *FS) Staging() *StagingStore {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.staging
+}
+
+// CloneForMount 为某个多挂载点创建独立根 CID 和只读锁的视图，共享同一份缓存与暂存盘。
 func (f *FS) CloneForMount(rootCID string, readOnly bool) *FS {
 	if rootCID == "" {
 		rootCID = f.RootCID()
@@ -56,6 +73,7 @@ func (f *FS) CloneForMount(rootCID string, readOnly bool) *FS {
 	return &FS{
 		api:      f.api,
 		chunks:   f.chunks,
+		staging:  f.Staging(),
 		root:     rootCID,
 		readOnly: readOnly,
 	}
@@ -138,6 +156,23 @@ func (f *FS) Resolve(ctx context.Context, rawPath string) (Node, error) {
 	var found provider.Entry
 
 	for i, seg := range parts {
+		isLast := i == len(parts)-1
+		if isLast {
+			if st := f.Staging(); st != nil {
+				if se, ok := st.Lookup(currentCID, seg); ok {
+					if se.Deleted {
+						return Node{}, ErrNotFound
+					}
+					if se.Materialized {
+						return Node{
+							Path:      clean,
+							ParentCID: currentCID,
+							Entry:     se.ToProviderEntry(),
+						}, nil
+					}
+				}
+			}
+		}
 		entries, err := f.api.ListDir(ctx, currentCID)
 		if err != nil {
 			return Node{}, err
@@ -154,7 +189,7 @@ func (f *FS) Resolve(ctx context.Context, rawPath string) (Node, error) {
 			return Node{}, ErrNotFound
 		}
 		parentCID = currentCID
-		if i < len(parts)-1 {
+		if !isLast {
 			if !found.IsDir {
 				return Node{}, ErrNotFound
 			}
@@ -169,7 +204,7 @@ func (f *FS) Resolve(ctx context.Context, rawPath string) (Node, error) {
 	}, nil
 }
 
-// List 列出目录路径下的所有子节点。
+// List 列出目录路径下的所有子节点（叠加本地 StagingStore 热覆盖视图）。
 func (f *FS) List(ctx context.Context, rawPath string) ([]provider.Entry, error) {
 	node, err := f.Resolve(ctx, rawPath)
 	if err != nil {
@@ -178,10 +213,47 @@ func (f *FS) List(ctx context.Context, rawPath string) ([]provider.Entry, error)
 	if !node.Entry.IsDir {
 		return nil, errors.New("目标不是文件夹")
 	}
-	return f.api.ListDir(ctx, node.Entry.ID)
+	entries, err := f.api.ListDir(ctx, node.Entry.ID)
+	if err != nil {
+		return nil, err
+	}
+	st := f.Staging()
+	if st == nil {
+		return entries, nil
+	}
+	staged := st.ListDir(node.Entry.ID)
+	if len(staged) == 0 {
+		return entries, nil
+	}
+	merged := make(map[string]provider.Entry, len(entries)+len(staged))
+	order := make([]string, 0, len(entries)+len(staged))
+	for _, e := range entries {
+		merged[e.Name] = e
+		order = append(order, e.Name)
+	}
+	for _, se := range staged {
+		if se.Deleted {
+			delete(merged, se.Name)
+			continue
+		}
+		if !se.Materialized {
+			continue
+		}
+		if _, exists := merged[se.Name]; !exists {
+			order = append(order, se.Name)
+		}
+		merged[se.Name] = se.ToProviderEntry()
+	}
+	out := make([]provider.Entry, 0, len(merged))
+	for _, name := range order {
+		if e, ok := merged[name]; ok {
+			out = append(out, e)
+		}
+	}
+	return out, nil
 }
 
-// ReadAt 从指定文件按偏移读取字节，自动走三级缓存。
+// ReadAt 从指定文件按偏移读取字节，优先命中本地 StagingStore 热副本，未命中回落三级缓存。
 func (f *FS) ReadAt(ctx context.Context, entry provider.Entry, dst []byte, offset int64) (int, error) {
 	if entry.IsDir {
 		return 0, errors.New("无法读取目录")
@@ -190,6 +262,64 @@ func (f *FS) ReadAt(ctx context.Context, entry provider.Entry, dst []byte, offse
 		return 0, nil
 	}
 	return f.chunks.ReadAt(ctx, entry.PickCode, entry.Size, dst, offset)
+}
+
+// ReadAtNode 按路径节点读取字节，优先直读本地 StagingStore 热副本（0 网络延迟）。
+func (f *FS) ReadAtNode(ctx context.Context, node Node, dst []byte, offset int64) (int, error) {
+	if node.Entry.IsDir {
+		return 0, errors.New("无法读取目录")
+	}
+	if offset >= node.Entry.Size || len(dst) == 0 {
+		return 0, nil
+	}
+	if st := f.Staging(); st != nil {
+		if se, ok := st.Lookup(node.ParentCID, node.Entry.Name); ok && !se.Deleted && se.Materialized {
+			if pinned, ok := st.OpenReader(se.ID); ok {
+				defer st.CloseReader(pinned.ID)
+				return st.ReadAt(pinned.ID, dst, offset)
+			}
+		}
+	}
+	return f.chunks.ReadAt(ctx, node.Entry.PickCode, node.Entry.Size, dst, offset)
+}
+
+// PinHeadTailAsync 在上传成功后将本地文件的头尾分片异步沉淀到 L2 磁盘 .pin 常驻缓存。
+func (f *FS) PinHeadTailAsync(localPath, pickCode string, size int64) {
+	if pickCode == "" || size <= 0 || f.chunks == nil {
+		return
+	}
+	disk := f.chunks.Disk()
+	if disk == nil {
+		return
+	}
+	chunkSize := f.chunks.ChunkSize()
+	go func() {
+		file, err := os.Open(localPath)
+		if err != nil {
+			return
+		}
+		defer file.Close()
+		pinIdx := func(idx int64) {
+			start := idx * chunkSize
+			if start >= size {
+				return
+			}
+			length := chunkSize
+			if start+length > size {
+				length = size - start
+			}
+			buf := make([]byte, length)
+			n, err := file.ReadAt(buf, start)
+			if n > 0 && (err == nil || errors.Is(err, io.EOF)) {
+				disk.Put(pickCode, idx, buf[:n], true)
+			}
+		}
+		pinIdx(0)
+		lastIdx := (size - 1) / chunkSize
+		if lastIdx > 0 {
+			pinIdx(lastIdx)
+		}
+	}()
 }
 
 // Mkdir 在指定路径新建文件夹（受只读锁保护）。

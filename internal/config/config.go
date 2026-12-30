@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -66,6 +68,14 @@ type Config struct {
 	ReadAhead     int    `json:"read_ahead_chunks"`
 	MinReqGapMS   int    `json:"min_request_gap_ms"`
 
+	// 写回暂存盘与高速上传配置
+	StagingDir        string `json:"staging_dir"`
+	StagingMaxGB      int    `json:"staging_max_gb"`
+	UploadConcurrency int    `json:"upload_concurrency"`
+	UploadPartMB      int    `json:"upload_part_mb"`
+	UploadDebounceMS  int    `json:"upload_debounce_ms"`
+	UseInternalOSS    bool   `json:"use_internal_oss"`
+
 	// 自动更新镜像前缀候选（空串表示直连 GitHub）
 	UpdateMirrors []string `json:"update_mirrors,omitempty"`
 
@@ -92,28 +102,46 @@ func DefaultCacheDir() string {
 	return filepath.Join(base, "115-mount", "chunks")
 }
 
+// DefaultStagingDir 返回默认本地高速写回暂存盘目录（与 L2 磁盘缓存同级）。
+func DefaultStagingDir() string {
+	if p := os.Getenv("MOUNT115_STAGING_DIR"); p != "" {
+		return p
+	}
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), "115-mount-staging")
+	}
+	return filepath.Join(base, "115-mount", "staging")
+}
+
 // Default 返回推荐的高性能默认配置。
 func Default() Config {
 	return Config{
-		ListenAddr:     "127.0.0.1:11580",
-		WebDAVPath:     "/dav",
-		WebDAVUser:     "admin",
-		WebDAVPass:     randomHex(12),
-		WebDAVReadOnly: true,
-		AdminToken:     randomHex(16),
-		RootCID:        "0",
-		MountPoint:     "",
-		MountAuto:      false,
-		ReadOnly:       true, // 默认开启防误删只读锁，可按挂载点或全局关闭
-		QRApp:          "qandroid",
-		DirCacheTTL:    60,
-		URLCacheTTL:    3600,
-		ChunkSizeKB:    4096, // 4 MB 分片
-		CacheBudgetMB:  256,  // L1 内存 256 MB LRU
-		DiskCacheDir:   DefaultCacheDir(),
-		DiskCacheMB:    10240, // L2 磁盘 10 GB LRU（含头尾常驻）
-		ReadAhead:      4,     // 顺序读 4 路并发预读（16 MB 窗口）
-		MinReqGapMS:    120,
+		ListenAddr:        "127.0.0.1:11580",
+		WebDAVPath:        "/dav",
+		WebDAVUser:        "admin",
+		WebDAVPass:        randomHex(12),
+		WebDAVReadOnly:    true,
+		AdminToken:        randomHex(16),
+		RootCID:           "0",
+		MountPoint:        "",
+		MountAuto:         false,
+		ReadOnly:          true, // 默认开启防误删只读锁，可按挂载点或全局关闭
+		QRApp:             "qandroid",
+		DirCacheTTL:       60,
+		URLCacheTTL:       3600,
+		ChunkSizeKB:       4096, // 4 MB 分片
+		CacheBudgetMB:     256,  // L1 内存 256 MB LRU
+		DiskCacheDir:      DefaultCacheDir(),
+		DiskCacheMB:       10240, // L2 磁盘 10 GB LRU（含头尾常驻）
+		ReadAhead:         4,     // 顺序读 4 路并发预读（16 MB 窗口）
+		MinReqGapMS:       120,
+		StagingDir:        DefaultStagingDir(),
+		StagingMaxGB:      50,
+		UploadConcurrency: 2,
+		UploadPartMB:      16,
+		UploadDebounceMS:  2000,
+		UseInternalOSS:    false,
 		UpdateMirrors: []string{
 			"",
 			"https://gh-proxy.com/",
@@ -209,6 +237,27 @@ func normalize(cfg *Config) {
 	if cfg.MinReqGapMS < 0 {
 		cfg.MinReqGapMS = 0
 	}
+	if cfg.StagingDir == "" {
+		cfg.StagingDir = def.StagingDir
+	}
+	if cfg.StagingMaxGB < 1 {
+		cfg.StagingMaxGB = def.StagingMaxGB
+	}
+	if cfg.UploadConcurrency < 1 {
+		cfg.UploadConcurrency = def.UploadConcurrency
+	}
+	if cfg.UploadConcurrency > 8 {
+		cfg.UploadConcurrency = 8
+	}
+	if cfg.UploadPartMB < 1 {
+		cfg.UploadPartMB = def.UploadPartMB
+	}
+	if cfg.UploadPartMB > 128 {
+		cfg.UploadPartMB = 128
+	}
+	if cfg.UploadDebounceMS < 0 {
+		cfg.UploadDebounceMS = def.UploadDebounceMS
+	}
 	if cfg.WebDAVPass == "" {
 		cfg.WebDAVPass = def.WebDAVPass
 	}
@@ -217,6 +266,49 @@ func normalize(cfg *Config) {
 	}
 	if len(cfg.UpdateMirrors) == 0 {
 		cfg.UpdateMirrors = def.UpdateMirrors
+	}
+	cfg.MountPoint = strings.TrimSpace(cfg.MountPoint)
+	// 清理历史配置中残留的空挂载项，避免前端出现幽灵条目或阻塞一键选盘。
+	if len(cfg.Mounts) > 0 {
+		cleaned := make([]MountConfig, 0, len(cfg.Mounts))
+		seenID := make(map[string]bool, len(cfg.Mounts))
+		for _, m := range cfg.Mounts {
+			if strings.TrimSpace(m.MountPoint) != "" && strings.TrimSpace(m.ID) != "" {
+				seenID[strings.TrimSpace(m.ID)] = true
+			}
+		}
+		usedID := make(map[string]bool, len(cfg.Mounts))
+		nextIdx := 1
+		for _, m := range cfg.Mounts {
+			m.MountPoint = strings.TrimSpace(m.MountPoint)
+			if m.MountPoint == "" {
+				continue
+			}
+			m.ID = strings.TrimSpace(m.ID)
+			if m.ID == "" || usedID[m.ID] {
+				if !usedID["default"] && !seenID["default"] {
+					m.ID = "default"
+				} else {
+					for {
+						cand := "m-" + strconv.Itoa(nextIdx)
+						nextIdx++
+						if !usedID[cand] && !seenID[cand] {
+							m.ID = cand
+							break
+						}
+					}
+				}
+			}
+			usedID[m.ID] = true
+			if strings.TrimSpace(m.Name) == "" {
+				m.Name = "115 网盘"
+			}
+			if strings.TrimSpace(m.RootCID) == "" {
+				m.RootCID = "0"
+			}
+			cleaned = append(cleaned, m)
+		}
+		cfg.Mounts = cleaned
 	}
 	// 向后兼容：若旧版只填了 MountPoint 而未建 Mounts 列表，自动同步一条默认挂载项。
 	if len(cfg.Mounts) == 0 && cfg.MountPoint != "" {

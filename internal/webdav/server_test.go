@@ -1,6 +1,7 @@
 package webdav
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Acefake/115-mount/internal/pan115"
+	"github.com/Acefake/115-mount/internal/upload"
 	"github.com/Acefake/115-mount/internal/vfs"
 )
 
@@ -115,3 +117,76 @@ func TestWebDAVServer_PropfindRangeAndReadOnly(t *testing.T) {
 		t.Fatalf("expected 201 on MKCOL in RW mode, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+type noopUploadBackend struct{}
+
+func (noopUploadBackend) UploadFile(context.Context, string, string, string, func(pan115.UploadProgress)) (pan115.UploadResult, error) {
+	return pan115.UploadResult{FileID: "new-fid", PickCode: "new-pc"}, nil
+}
+
+func TestWebDAVServer_PutStagingImmediateReadAndPropfind(t *testing.T) {
+	mock115 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/files" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "count": 0, "data": []any{}})
+		}
+	}))
+	defer mock115.Close()
+
+	raw := pan115.NewClient("UID=1", 0)
+	raw.SetBaseURL(mock115.URL)
+	cc := pan115.NewCachedClient(raw, time.Minute, time.Hour)
+	st := vfs.NewStagingStore(t.TempDir(), 10<<20)
+	v := vfs.New(cc, "0", nil, false)
+	v.SetStaging(st)
+	q := upload.NewQueueWithBackend(cc, noopUploadBackend{}, st, upload.Config{Concurrency: 1, Debounce: 5 * time.Second})
+	defer q.Close()
+	dav := New(v, q, "/dav", "admin", "secret", false)
+
+	// PUT 写入应落入 StagingStore 并返回 201
+	req := httptest.NewRequest(http.MethodPut, "/dav/draft.prproj", strings.NewReader("editing-v1"))
+	req.SetBasicAuth("admin", "secret")
+	rec := httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on PUT, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 未上传完成前 PROPFIND 应立即看到 draft.prproj
+	req = httptest.NewRequest("PROPFIND", "/dav/", nil)
+	req.SetBasicAuth("admin", "secret")
+	req.Header.Set("Depth", "1")
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "draft.prproj") {
+		t.Fatalf("PROPFIND should include staged draft.prproj: %s", rec.Body.String())
+	}
+
+	// GET 应立即直读本地暂存盘
+	req = httptest.NewRequest(http.MethodGet, "/dav/draft.prproj", nil)
+	req.SetBasicAuth("admin", "secret")
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "editing-v1" {
+		t.Fatalf("GET staged file mismatch: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 模拟 PUT 半途断连错误：现有 draft.prproj 完好内容不得被覆盖损坏
+	req = httptest.NewRequest(http.MethodPut, "/dav/draft.prproj", errReader{})
+	req.SetBasicAuth("admin", "secret")
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code < 400 {
+		t.Fatalf("expected error status on aborted PUT, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/dav/draft.prproj", nil)
+	req.SetBasicAuth("admin", "secret")
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "editing-v1" {
+		t.Fatalf("aborted PUT must not corrupt existing file: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, context.Canceled }

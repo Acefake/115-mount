@@ -110,6 +110,13 @@ func (c *ChunkCache) Disk() *DiskCache {
 	return c.disk
 }
 
+// ChunkSize 返回当前分片大小（字节）。
+func (c *ChunkCache) ChunkSize() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.chunkSize
+}
+
 // Configure 热更新缓存参数。
 func (c *ChunkCache) Configure(chunkSize, budgetBytes int64, readAhead int) {
 	c.mu.Lock()

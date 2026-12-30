@@ -3,281 +3,1762 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>115-mount · 轻量高性能本地挂载</title>
+  <title>115-mount</title>
   <style>
     :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --sidebar-bg: #f7f8fa;
+      --surface: #ffffff;
+      --surface-muted: #f4f5f7;
+      --hover: rgba(15, 23, 42, 0.045);
+      --active: rgba(15, 23, 42, 0.075);
+      --border: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(15, 23, 42, 0.18);
+      --text: #111827;
+      --text-secondary: #374151;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: rgba(37, 99, 235, 0.1);
+      --btn-primary-bg: #111827;
+      --btn-primary-hover: #1f2937;
+      --btn-primary-text: #ffffff;
+      --ok: #16a34a;
+      --ok-soft: rgba(22, 163, 74, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --err: #dc2626;
+      --err-soft: rgba(220, 38, 38, 0.1);
+      --shadow-dialog: 0 18px 50px rgba(15, 23, 42, 0.16), 0 2px 10px rgba(15, 23, 42, 0.06);
+      --radius-sm: 8px;
+      --radius-md: 10px;
+      --radius-lg: 16px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0c0d10;
+        --sidebar-bg: #111318;
+        --surface: #13161c;
+        --surface-muted: #181c24;
+        --hover: rgba(255, 255, 255, 0.05);
+        --active: rgba(255, 255, 255, 0.09);
+        --border: rgba(255, 255, 255, 0.085);
+        --border-strong: rgba(255, 255, 255, 0.18);
+        --text: #f1f5f9;
+        --text-secondary: #cbd5e1;
+        --muted: #8b94a5;
+        --accent: #3b82f6;
+        --accent-hover: #60a5fa;
+        --accent-soft: rgba(59, 130, 246, 0.16);
+        --btn-primary-bg: #f1f5f9;
+        --btn-primary-hover: #e2e8f0;
+        --btn-primary-text: #0f172a;
+        --ok: #22c55e;
+        --ok-soft: rgba(34, 197, 94, 0.14);
+        --warn: #f59e0b;
+        --warn-soft: rgba(245, 158, 11, 0.14);
+        --err: #ef4444;
+        --err-soft: rgba(239, 68, 68, 0.14);
+        --shadow-dialog: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.06);
+      }
+    }
+
+    :root[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #0e1014;
-      --card: #161920;
-      --sub: #101319;
-      --border: #252a34;
-      --text: #eef1f6;
+      --bg: #0c0d10;
+      --sidebar-bg: #111318;
+      --surface: #13161c;
+      --surface-muted: #181c24;
+      --hover: rgba(255, 255, 255, 0.05);
+      --active: rgba(255, 255, 255, 0.09);
+      --border: rgba(255, 255, 255, 0.085);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text: #f1f5f9;
+      --text-secondary: #cbd5e1;
       --muted: #8b94a5;
       --accent: #3b82f6;
+      --accent-hover: #60a5fa;
+      --accent-soft: rgba(59, 130, 246, 0.16);
+      --btn-primary-bg: #f1f5f9;
+      --btn-primary-hover: #e2e8f0;
+      --btn-primary-text: #0f172a;
       --ok: #22c55e;
+      --ok-soft: rgba(34, 197, 94, 0.14);
       --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.14);
       --err: #ef4444;
+      --err-soft: rgba(239, 68, 68, 0.14);
+      --shadow-dialog: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.06);
     }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+    }
+
     * { box-sizing: border-box; }
-    body {
-      margin: 0; padding: 20px;
-      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-      background: var(--bg); color: var(--text);
+
+    html, body {
+      height: 100%;
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
-    .wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 14px; }
-    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-    .title-group { display: flex; align-items: baseline; gap: 8px; }
-    h1 { margin: 0; font-size: 20px; font-weight: 600; }
-    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 10px; flex-wrap: wrap; }
-    .tab { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 6px 12px; border-radius: 8px; cursor: pointer; }
-    .tab.active { background: var(--card); color: var(--text); border-color: var(--border); }
-    .panel { display: none; gap: 14px; }
-    .panel.active { display: grid; }
-    .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; background: var(--card); border: 1px solid var(--border); }
-    .badge.ok { color: var(--ok); border-color: rgba(34,197,94,.4); }
-    .badge.warn { color: var(--warn); border-color: rgba(245,158,11,.4); }
-    .badge.err { color: var(--err); border-color: rgba(239,68,68,.4); }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: grid; gap: 12px; }
-    .card.banner { border-color: rgba(59,130,246,.55); background: #131b2b; }
-    .card.alert { border-color: rgba(245,158,11,.55); background: #231c10; }
-    .card h2 { margin: 0; font-size: 15px; font-weight: 600; }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; }
-    .stat { background: var(--sub); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
-    .stat .k { color: var(--muted); font-size: 12px; }
-    .stat .v { font-size: 15px; font-weight: 600; margin-top: 2px; word-break: break-all; }
-    input[type="text"], input[type="number"], input:not([type]), select, textarea {
-      width: 100%; background: #0d1015; color: var(--text);
-      border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font: inherit;
+
+    /* 应用内默认隐藏滚动条外观，保留所有滚动与键盘导航 */
+    .scroll-hidden {
+      scrollbar-width: none;
+      -ms-overflow-style: none;
     }
+    .scroll-hidden::-webkit-scrollbar {
+      display: none;
+    }
+    @media (prefers-contrast: more) {
+      .scroll-hidden { scrollbar-width: auto; }
+      .scroll-hidden::-webkit-scrollbar { display: initial; }
+    }
+
+    .app {
+      display: flex;
+      height: 100%;
+      min-height: 100vh;
+    }
+
+    /* 左侧窄导航栏 */
+    .sidebar {
+      width: 224px;
+      flex: 0 0 224px;
+      background: var(--sidebar-bg);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 18px 12px 14px;
+      gap: 16px;
+      overflow-y: auto;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 10px;
+      min-height: 36px;
+    }
+    .brand-icon {
+      width: 22px;
+      height: 22px;
+      color: var(--text);
+      flex: 0 0 auto;
+    }
+    .brand-name {
+      font-size: 15px;
+      font-weight: 680;
+      letter-spacing: -0.01em;
+    }
+    .brand-ver {
+      margin-left: auto;
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .nav {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .nav-btn {
+      width: 100%;
+      height: 38px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-secondary);
+      font: inherit;
+      font-weight: 450;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .nav-btn:hover {
+      background: var(--hover);
+      color: var(--text);
+    }
+    .nav-btn.active {
+      background: var(--active);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .nav-btn svg {
+      width: 18px;
+      height: 18px;
+      flex: 0 0 auto;
+      opacity: 0.78;
+    }
+    .nav-btn.active svg {
+      opacity: 1;
+      color: var(--accent);
+    }
+    .nav-label {
+      flex: 1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .nav-count {
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sidebar-foot {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .acct-mini {
+      width: 100%;
+      padding: 8px 10px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      cursor: pointer;
+      text-align: left;
+    }
+    .acct-mini:hover { background: var(--hover); }
+    .acct-meta { min-width: 0; flex: 1; }
+    .acct-name {
+      font-size: 13px;
+      font-weight: 550;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .acct-sub {
+      font-size: 12px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 状态点（辅助状态文本，不单靠颜色表达） */
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+      flex: 0 0 auto;
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+
+    /* 主工作区 */
+    .main {
+      flex: 1;
+      min-width: 0;
+      overflow-y: auto;
+      padding: 28px 36px 56px;
+    }
+    .container {
+      max-width: 820px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    /* 全局按需提示条（仅限异常/更新） */
+    .notice {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--surface-muted);
+      flex-wrap: wrap;
+    }
+    .notice.show { display: flex; }
+    .notice.info { border-color: rgba(59, 130, 246, 0.35); background: var(--accent-soft); }
+    .notice.warn { border-color: rgba(245, 158, 11, 0.38); background: var(--warn-soft); }
+    .notice-body { min-width: 0; flex: 1; }
+    .notice-title { font-weight: 600; font-size: 14px; }
+    .notice-desc { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+
+    /* 页面容器 */
+    .panel { display: none; flex-direction: column; gap: 28px; }
+    .panel.active { display: flex; }
+
+    /* 页头：左对齐标题 + 数量，右侧常用操作垂直居中 */
+    .page-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    #tab-settings .page-head {
+      position: sticky;
+      top: -28px;
+      z-index: 10;
+      background: var(--bg);
+      padding: 14px 0 12px;
+      margin: -14px 0 -10px;
+    }
+    .page-title-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      min-width: 0;
+    }
+    h1.page-title {
+      margin: 0;
+      font-size: 26px;
+      line-height: 1.25;
+      font-weight: 680;
+      letter-spacing: -0.02em;
+    }
+    .title-count {
+      font-size: 14px;
+      font-weight: 450;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .head-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* 分区：留白分组，标题与正文共左线 */
+    .section {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 28px;
+      flex-wrap: wrap;
+    }
+    .section-title-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+    h2.section-title {
+      margin: 0;
+      font-size: 18px;
+      line-height: 1.3;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .section-sub {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-top: -6px;
+    }
+
+    /* 单层细框分组容器（不卡片套卡片） */
+    .frame {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      overflow: hidden;
+    }
+    .frame-pad {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* 行式列表（组内短细线分隔） */
+    .rows {
+      display: flex;
+      flex-direction: column;
+    }
+    .row-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 16px;
+      min-height: 54px;
+      position: relative;
+      transition: background 0.1s ease;
+    }
+    .row-item + .row-item::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 16px;
+      right: 16px;
+      height: 1px;
+      background: var(--border);
+    }
+    .row-item.clickable { cursor: pointer; }
+    .row-item.clickable:hover { background: var(--hover); }
+    .row-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .row-title-line {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+    .row-title {
+      font-size: 14px;
+      font-weight: 560;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 100%;
+    }
+    .row-meta {
+      font-size: 12.5px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .row-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: 0 0 auto;
+    }
+
+    /* 指标网格：直接平铺，细线分隔，不套盒 */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      overflow: hidden;
+    }
+    .metric-cell {
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      min-width: 0;
+    }
+    .metric-cell:nth-child(2n) { border-right: 0; }
+    .metric-cell:nth-last-child(-n+2) { border-bottom: 0; }
+    .metric-cell.span-2 {
+      grid-column: 1 / -1;
+      border-right: 0;
+    }
+    .metric-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .metric-label {
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .metric-pct {
+      font-size: 12.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .metric-val {
+      font-size: 16px;
+      font-weight: 620;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.01em;
+      word-break: break-word;
+    }
+    .metric-sub {
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 极简绿灰细进度条 */
+    .bar {
+      height: 4px;
+      width: 100%;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--ok);
+      transition: width 0.2s ease;
+    }
+    .bar-fill.accent { background: var(--accent); }
+    .bar-fill.warn { background: var(--warn); }
+
+    /* 状态短文字（不用成排胶囊） */
+    .status-text {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .status-text.ok { color: var(--ok); }
+    .status-text.warn { color: var(--warn); }
+    .status-text.err { color: var(--err); }
+
+    /* 按钮体系 */
     button {
-      background: var(--accent); color: #fff; border: 0; border-radius: 8px;
-      padding: 7px 13px; font: inherit; font-weight: 500; cursor: pointer;
+      font: inherit;
+      cursor: pointer;
     }
-    button.sec { background: #232833; color: var(--text); }
-    button.danger { background: #7f1d1d; }
-    button:disabled { opacity: .5; cursor: not-allowed; }
-    .muted { color: var(--muted); font-size: 12px; }
-    .err { color: var(--err); font-size: 13px; }
-    code { background: #0d1015; padding: 2px 6px; border-radius: 6px; font-size: 12px; }
-    img.qr { width: 160px; height: 160px; border-radius: 8px; background: #fff; padding: 6px; }
-    label.toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px; }
-    .list { display: grid; gap: 8px; }
-    .item { background: var(--sub); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-    pre.logbox { background: #090b0f; border: 1px solid var(--border); border-radius: 8px; padding: 10px; max-height: 280px; overflow: auto; font-size: 12px; margin: 0; color: #cbd5e1; }
-    dialog { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 12px; width: min(520px, 92vw); padding: 16px; }
-    dialog::backdrop { background: rgba(0,0,0,.6); }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .btn {
+      height: 34px;
+      padding: 0 13px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: transparent;
+      color: var(--text);
+      font-size: 13.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--hover); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn svg { width: 16px; height: 16px; flex: 0 0 auto; }
+
+    .btn-primary {
+      background: var(--btn-primary-bg);
+      border-color: var(--btn-primary-bg);
+      color: var(--btn-primary-text);
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--btn-primary-hover);
+      border-color: var(--btn-primary-hover);
+    }
+
+    .btn-ghost {
+      border-color: transparent;
+      color: var(--text-secondary);
+      padding: 0 10px;
+    }
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--hover);
+      color: var(--text);
+    }
+
+    .btn-danger-ghost {
+      border-color: transparent;
+      color: var(--err);
+      padding: 0 10px;
+    }
+    .btn-danger-ghost:hover:not(:disabled) {
+      background: var(--err-soft);
+    }
+
+    .btn-danger {
+      background: var(--err);
+      border-color: var(--err);
+      color: #ffffff;
+    }
+    .btn-danger:hover:not(:disabled) { opacity: 0.9; }
+
+    .icon-btn {
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .icon-btn:hover:not(:disabled) {
+      background: var(--hover);
+      color: var(--text);
+    }
+    .icon-btn.danger:hover:not(:disabled) {
+      background: var(--err-soft);
+      color: var(--err);
+    }
+    .icon-btn svg { width: 17px; height: 17px; }
+
+    /* 表单控件：统一透明底 + 1px 细边框，复合输入单层外框 */
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+    }
+    .field label.field-label {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+    .field-hint {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    input[type="text"],
+    input[type="number"],
+    input[type="password"],
+    input:not([type]),
+    select,
+    textarea {
+      width: 100%;
+      min-height: 36px;
+      padding: 7px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-size: 13.5px;
+      transition: border-color 0.12s ease;
+    }
+    select {
+      background-color: var(--surface);
+    }
+    select option {
+      background-color: var(--surface);
+      color: var(--text);
+    }
+    textarea {
+      min-height: 68px;
+      resize: vertical;
+      line-height: 1.5;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    /* 复合输入只画一层外框 */
+    .input-group {
+      display: flex;
+      align-items: center;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: transparent;
+      min-height: 36px;
+      overflow: hidden;
+      transition: border-color 0.12s ease;
+    }
+    .input-group:focus-within {
+      border-color: var(--accent);
+    }
+    .input-group input {
+      border: 0;
+      border-radius: 0;
+      min-height: 34px;
+      flex: 1;
+      min-width: 0;
+    }
+    .input-group input:focus { outline: none; }
+    .input-group .group-btn {
+      height: 34px;
+      padding: 0 11px;
+      border: 0;
+      border-left: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 13px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }
+    .input-group .group-btn:hover { background: var(--hover); color: var(--text); }
+
+    /* 设置行：左名称与说明，右开关/短控件 */
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 13px 16px;
+      position: relative;
+      flex-wrap: wrap;
+    }
+    .setting-row + .setting-row::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 16px;
+      right: 16px;
+      height: 1px;
+      background: var(--border);
+    }
+    .setting-row.stack {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+    .setting-info {
+      flex: 1;
+      min-width: 180px;
+    }
+    .setting-name {
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--text);
+    }
+    .setting-desc {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .setting-control {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .setting-control input[type="number"] {
+      width: 112px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .setting-control input[type="text"] {
+      width: 280px;
+      max-width: 100%;
+    }
+
+    /* 开关控件 */
+    .switch {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      cursor: pointer;
+    }
+    .switch input {
+      position: absolute;
+      opacity: 0;
+      width: 1px;
+      height: 1px;
+    }
+    .switch-track {
+      width: 36px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--border-strong);
+      position: relative;
+      transition: background 0.15s ease;
+    }
+    .switch-track::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+      transition: transform 0.15s ease;
+    }
+    .switch input:checked + .switch-track {
+      background: var(--accent);
+    }
+    .switch input:checked + .switch-track::after {
+      transform: translateX(16px);
+    }
+    .switch input:focus-visible + .switch-track {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* 互斥分段控件 */
+    .segmented {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      gap: 2px;
+    }
+    .segmented button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 5px 11px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .segmented button.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    /* 代码与日志 */
+    code.inline {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      background: var(--surface-muted);
+      padding: 2px 6px;
+      border-radius: 5px;
+      word-break: break-all;
+    }
+    pre.logbox {
+      margin: 0;
+      padding: 12px 14px;
+      max-height: 260px;
+      overflow: auto;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--text-secondary);
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    /* 登录与二维码 */
+    .login-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+    .qr-box {
+      display: none;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .qr-box.show { display: flex; }
+    img.qr {
+      width: 148px;
+      height: 148px;
+      border-radius: var(--radius-md);
+      background: #ffffff;
+      padding: 8px;
+      border: 1px solid var(--border);
+    }
+
+    /* 空状态：居中真实图形 + 简短引导 + 主操作 */
+    .empty-state {
+      padding: 44px 24px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    .empty-icon {
+      width: 34px;
+      height: 34px;
+      color: var(--muted);
+      opacity: 0.7;
+    }
+    .empty-title {
+      font-size: 15px;
+      font-weight: 560;
+      color: var(--text);
+    }
+    .empty-desc {
+      font-size: 13px;
+      color: var(--muted);
+      max-width: 380px;
+    }
+
+    /* 弹窗：16px 圆角、固定头尾、正文独立滚动 */
+    dialog {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+      color: var(--text);
+      padding: 0;
+      width: min(500px, calc(100vw - 24px));
+      max-height: calc(100vh - 32px);
+      box-shadow: var(--shadow-dialog);
+      overflow: hidden;
+    }
+    dialog[open] {
+      display: flex;
+      flex-direction: column;
+    }
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.45);
+    }
+    .dlg-head {
+      padding: 16px 20px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      flex: 0 0 auto;
+    }
+    .dlg-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 620;
+    }
+    .dlg-body {
+      padding: 16px 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      flex: 1 1 auto;
+      min-height: 120px;
+    }
+    .dlg-foot {
+      padding: 12px 20px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      border-top: 1px solid var(--border);
+      flex: 0 0 auto;
+    }
+
+    .dlg-toggles {
+      border-top: 1px solid var(--border);
+      padding-top: 4px;
+      display: flex;
+      flex-direction: column;
+    }
+    .dlg-toggles .setting-row {
+      padding: 10px 0;
+    }
+    .dlg-toggles .setting-row + .setting-row::before {
+      left: 0;
+      right: 0;
+    }
+    .form-2col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .err-text {
+      color: var(--err);
+      font-size: 12.5px;
+    }
+    .ok-text {
+      color: var(--ok);
+      font-size: 12.5px;
+    }
+    .muted-text {
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+
+    /* 轻量 Toast */
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      padding: 9px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--btn-primary-bg);
+      color: var(--btn-primary-text);
+      font-size: 13px;
+      font-weight: 500;
+      box-shadow: var(--shadow-dialog);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(6px);
+      transition: opacity 0.16s ease, transform 0.16s ease;
+      z-index: 100;
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* 窄屏响应：先导航转横排，再指标与双列折叠 */
+    @media (max-width: 780px) {
+      .app { flex-direction: column; height: auto; }
+      .sidebar {
+        width: 100%;
+        flex: none;
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+        padding: 12px 16px;
+        gap: 10px;
+      }
+      .brand { padding: 0 2px; }
+      .nav {
+        flex-direction: row;
+        overflow-x: auto;
+        gap: 4px;
+      }
+      .nav-btn {
+        width: auto;
+        padding: 0 11px;
+        height: 34px;
+      }
+      .sidebar-foot { display: none; }
+      .main { padding: 20px 16px 40px; }
+      #tab-settings .page-head { top: -20px; }
+      .metrics-grid { grid-template-columns: 1fr; }
+      .metric-cell { border-right: 0 !important; border-bottom: 1px solid var(--border) !important; }
+      .metric-cell:last-child { border-bottom: 0 !important; }
+      .form-2col { grid-template-columns: 1fr; }
+      .setting-control input[type="text"] { width: 100%; }
+      .row-item { flex-wrap: wrap; }
+      .row-actions { width: 100%; justify-content: flex-end; }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <div class="title-group">
-        <h1>115-mount</h1>
-        <span id="verTag" class="muted"></span>
+  <div class="app">
+    <aside class="sidebar scroll-hidden" aria-label="主导航">
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="7" rx="2" />
+          <rect x="3" y="13" width="18" height="7" rx="2" />
+          <line x1="7" y1="7.5" x2="7.01" y2="7.5" />
+          <line x1="7" y1="16.5" x2="7.01" y2="16.5" />
+        </svg>
+        <span class="brand-name">115-mount</span>
+        <span id="verTag" class="brand-ver"></span>
       </div>
-      <div class="row">
-        <label class="toggle"><input type="checkbox" id="autostartChk" /> 开机自启</label>
-        <button class="sec" id="checkUpdateBtn">检查更新</button>
-        <span id="loginBadge" class="badge warn">加载中…</span>
-      </div>
-    </header>
 
-    <div id="updateBanner" class="card banner" style="display:none;">
-      <div class="row" style="justify-content:space-between;">
-        <h2 id="updateTitle">发现新版本</h2>
-        <button id="applyUpdateBtn">立即更新并重启</button>
-      </div>
-      <div id="updateMsg" class="muted"></div>
-    </div>
+      <nav class="nav scroll-hidden" role="tablist">
+        <button class="nav-btn active" data-tab="overview" role="tab" aria-selected="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span class="nav-label">总览</span>
+        </button>
+        <button class="nav-btn" data-tab="mounts" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/></svg>
+          <span class="nav-label">挂载点</span>
+          <span id="navMountCount" class="nav-count"></span>
+        </button>
+        <button class="nav-btn" data-tab="uploads" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 20h16"/></svg>
+          <span class="nav-label">上传队列</span>
+          <span id="navUploadCount" class="nav-count"></span>
+        </button>
+        <button class="nav-btn" data-tab="ecosystem" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m10 9 5 3-5 3V9z"/></svg>
+          <span class="nav-label">媒体库与 STRM</span>
+        </button>
+        <button class="nav-btn" data-tab="settings" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="nav-label">设置</span>
+        </button>
+      </nav>
 
-    <div id="throttleBanner" class="card alert" style="display:none;">
-      <h2 id="throttleTitle">115 限频保护生效中</h2>
-      <div id="throttleMsg" class="muted"></div>
-    </div>
-
-    <nav class="tabs">
-      <button class="tab active" data-tab="overview">总览与性能</button>
-      <button class="tab" data-tab="mounts">多挂载点与目录</button>
-      <button class="tab" data-tab="uploads">异步上传队列</button>
-      <button class="tab" data-tab="ecosystem">媒体库联动 &amp; STRM</button>
-      <button class="tab" data-tab="settings">设置与诊断</button>
-    </nav>
-
-    <!-- 总览 -->
-    <section id="tab-overview" class="panel active">
-      <div class="card">
-        <h2>账号与空间</h2>
-        <div id="accountBox" class="row"></div>
-        <div id="loginBox" style="display:none; gap:10px;">
-          <div class="row">
-            <button id="qrBtn">扫码登录</button>
-            <span id="qrStatus" class="muted"></span>
+      <div class="sidebar-foot">
+        <button class="acct-mini" id="sidebarAcctBtn" title="查看账号状态">
+          <span id="sidebarDot" class="dot warn"></span>
+          <div class="acct-meta">
+            <div id="sidebarAcctName" class="acct-name">加载中…</div>
+            <div id="sidebarAcctSub" class="acct-sub">115 网盘</div>
           </div>
-          <div id="qrWrap" style="display:none;"><img id="qrImg" class="qr" alt="115 二维码" /></div>
-          <div class="muted">或直接导入 Cookie：</div>
-          <textarea id="cookieInput" rows="2" placeholder="UID=...; CID=...; SEID=...; KID=..."></textarea>
-          <div><button class="sec" id="cookieBtn">导入 Cookie</button></div>
-        </div>
-        <div id="authErr" class="err"></div>
+        </button>
       </div>
+    </aside>
 
-      <div class="card">
-        <div class="row" style="justify-content:space-between;">
-          <h2>实时性能与三级缓存</h2>
-          <button class="sec" id="clearCacheBtn">清空全部缓存</button>
+    <main class="main scroll-hidden">
+      <div class="container">
+        <!-- 按需提示条 -->
+        <div id="updateBanner" class="notice info" role="status">
+          <div class="notice-body">
+            <div id="updateTitle" class="notice-title">发现新版本</div>
+            <div id="updateMsg" class="notice-desc"></div>
+          </div>
+          <button class="btn btn-primary" id="applyUpdateBtn">立即更新并重启</button>
         </div>
-        <div class="grid" id="perfGrid"></div>
-      </div>
 
-      <div class="card">
-        <h2>驱动检测与零驱动 WebDAV</h2>
-        <div id="driverBox" class="muted"></div>
-        <div class="grid">
-          <div class="stat"><div class="k">WebDAV 地址</div><div class="v"><code id="davUrl"></code></div></div>
-          <div class="stat"><div class="k">用户名</div><div class="v"><code id="davUser"></code></div></div>
-          <div class="stat"><div class="k">密码</div><div class="v"><code id="davPass"></code></div></div>
+        <div id="throttleBanner" class="notice warn" role="alert">
+          <div class="notice-body">
+            <div class="notice-title">115 限频保护生效中</div>
+            <div id="throttleMsg" class="notice-desc"></div>
+          </div>
         </div>
-      </div>
-    </section>
 
-    <!-- 多挂载点 -->
-    <section id="tab-mounts" class="panel">
-      <div class="card">
-        <h2>新增 / 编辑挂载点</h2>
-        <div class="grid">
-          <div><div class="muted">名称</div><input id="mName" placeholder="如：电影库" /></div>
-          <div>
-            <div class="muted">115 目录 CID（0 为根目录）</div>
-            <div class="row" style="flex-wrap:nowrap;">
-              <input id="mCid" value="0" />
-              <button class="sec" id="pickDirBtn" style="white-space:nowrap;">选目录</button>
+        <div id="driverInstallBanner" class="notice info" role="status">
+          <div class="notice-body">
+            <div id="driverInstallTitle" class="notice-title">正在准备本地挂载驱动…</div>
+            <div id="driverInstallMsg" class="notice-desc"></div>
+          </div>
+          <button class="btn" id="driverInstallRetryBtn" style="display:none;">重试</button>
+        </div>
+
+        <!-- 1. 总览 -->
+        <section id="tab-overview" class="panel active">
+          <div class="page-head">
+            <div class="page-title-wrap">
+              <h1 class="page-title">总览</h1>
+            </div>
+            <div class="head-actions">
+              <button class="icon-btn" id="refreshNowBtn" title="立即刷新" aria-label="立即刷新">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              </button>
+              <button class="btn" id="clearCacheBtn">清空缓存</button>
+              <button class="btn btn-primary" id="quickMountBtn">一键挂载到本地</button>
             </div>
           </div>
-          <div><div class="muted">本地挂载路径</div><input id="mPath" placeholder="macOS: /Volumes/115 / Win: X:" /></div>
-        </div>
-        <div class="row">
-          <label class="toggle"><input type="checkbox" id="mRO" checked /> 只读防误删锁</label>
-          <label class="toggle"><input type="checkbox" id="mAuto" /> 启动时自动挂载</label>
-          <button id="addMountBtn">保存并挂载</button>
-        </div>
-        <div id="mountErr" class="err"></div>
-      </div>
-      <div class="card">
-        <h2>已配置挂载点</h2>
-        <div id="mountsList" class="list"></div>
-      </div>
-    </section>
 
-    <!-- 上传队列 -->
-    <section id="tab-uploads" class="panel">
-      <div class="card">
-        <h2>异步上传与秒传队列</h2>
-        <div class="muted">关闭挂载点「只读防误删锁」后，向本地盘或 WebDAV 写入的文件会自动进入此队列，前台即刻返回、后台计算 SHA1 走 115 秒传。</div>
-        <div id="uploadsList" class="list"></div>
-      </div>
-    </section>
+          <div class="section">
+            <div class="section-head">
+              <h2 class="section-title">账号与空间</h2>
+              <div id="accountActions"></div>
+            </div>
+            <div class="frame">
+              <div class="frame-pad" id="accountSignedIn" style="display:none;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+                  <div style="display:flex; align-items:center; gap:8px;">
+                    <span class="dot ok"></span>
+                    <strong id="acctDisplayName"></strong>
+                  </div>
+                  <span id="acctSpaceText" class="muted-text" style="font-variant-numeric:tabular-nums;"></span>
+                </div>
+                <div id="acctSpaceBarWrap" style="display:none; flex-direction:column; gap:6px;">
+                  <div class="bar"><div id="acctSpaceBar" class="bar-fill" style="width:0%;"></div></div>
+                  <div style="display:flex; justify-content:space-between; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums;">
+                    <span id="acctSpaceUsed"></span>
+                    <span id="acctSpaceRemain"></span>
+                  </div>
+                </div>
+              </div>
 
-    <!-- 媒体库联动 & STRM -->
-    <section id="tab-ecosystem" class="panel">
-      <div class="card">
-        <h2>媒体库变更 Webhook（影盒 / Emby / Jellyfin）</h2>
-        <div class="grid">
-          <div><div class="muted">名称</div><input id="whName" placeholder="如：影盒 NAS" /></div>
-          <div>
-            <div class="muted">类型</div>
-            <select id="whType">
-              <option value="yingbox">影盒 (yingbox)</option>
-              <option value="emby">Emby</option>
-              <option value="jellyfin">Jellyfin</option>
-              <option value="generic">通用 Webhook</option>
-            </select>
+              <div class="frame-pad login-grid" id="loginBox" style="display:none;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+                  <div>
+                    <div style="font-weight:560;">登录 115 账号</div>
+                    <div class="muted-text">使用 115 App 扫码，或直接粘贴浏览器 Cookie</div>
+                  </div>
+                  <button class="btn btn-primary" id="qrBtn">生成二维码</button>
+                </div>
+                <div id="qrWrap" class="qr-box">
+                  <img id="qrImg" class="qr" alt="115 登录二维码" />
+                  <div>
+                    <div id="qrStatus" style="font-weight:500;">请使用 115 App 扫码确认…</div>
+                    <div class="muted-text" style="margin-top:4px;">确认后自动同步会话并刷新状态</div>
+                  </div>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="cookieInput">导入 Cookie</label>
+                  <textarea id="cookieInput" rows="2" placeholder="UID=...; CID=...; SEID=...; KID=..."></textarea>
+                </div>
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+                  <span id="authErr" class="err-text"></span>
+                  <button class="btn" id="cookieBtn">导入 Cookie</button>
+                </div>
+              </div>
+            </div>
           </div>
-          <div><div class="muted">服务地址</div><input id="whUrl" placeholder="http://127.0.0.1:31480" /></div>
-          <div><div class="muted">Token / API Key</div><input id="whToken" placeholder="可选" /></div>
-          <div><div class="muted">监听 115 CID</div><input id="whCid" value="0" /></div>
-          <div><div class="muted">媒体库挂载根路径</div><input id="whMountRoot" placeholder="/mnt/115" /></div>
-        </div>
-        <div><button id="addWhBtn">添加 Webhook</button></div>
-        <div id="whList" class="list"></div>
-      </div>
 
-      <div class="card">
-        <h2>本地 STRM 镜像生成（零带宽扫库）</h2>
-        <div class="grid">
-          <div><div class="muted">任务名称</div><input id="strmName" placeholder="如：影视 STRM" /></div>
-          <div><div class="muted">源 115 CID</div><input id="strmCid" value="0" /></div>
-          <div><div class="muted">本地输出目录</div><input id="strmOut" placeholder="/mnt/strm 或 D:\strm" /></div>
-          <div><div class="muted">播放基地址（默认本机）</div><input id="strmBase" placeholder="留空自动使用本机地址" /></div>
-        </div>
-        <div class="row">
-          <label class="toggle"><input type="checkbox" id="strmClean" checked /> 清理远端已删的孤儿 .strm</label>
-          <button id="addStrmBtn">添加 STRM 任务</button>
-        </div>
-        <div id="strmList" class="list"></div>
-      </div>
-    </section>
-
-    <!-- 设置与诊断 -->
-    <section id="tab-settings" class="panel">
-      <div class="card">
-        <h2>缓存、读写与更新镜像设置</h2>
-        <div class="grid">
-          <div><div class="muted">L1 内存缓存上限 (MB)</div><input type="number" id="cfgMemMB" /></div>
-          <div><div class="muted">L2 磁盘缓存上限 (MB，0 禁用)</div><input type="number" id="cfgDiskMB" /></div>
-          <div><div class="muted">L2 磁盘缓存目录</div><input id="cfgDiskDir" /></div>
-          <div><div class="muted">分片大小 (KB)</div><input type="number" id="cfgChunkKB" /></div>
-          <div><div class="muted">顺序预读片数</div><input type="number" id="cfgAhead" /></div>
-          <div><div class="muted">目录缓存 TTL (秒)</div><input type="number" id="cfgDirTTL" /></div>
-        </div>
-        <div class="row">
-          <label class="toggle"><input type="checkbox" id="cfgDavRO" /> WebDAV 只读保护</label>
-        </div>
-        <div>
-          <div class="muted">自动更新下载镜像前缀（每行一个，空行代表直连 GitHub）</div>
-          <textarea id="cfgMirrors" rows="3"></textarea>
-        </div>
-        <div class="row">
-          <button id="saveSettingsBtn">保存并立即生效</button>
-          <span id="settingsMsg" class="muted"></span>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="row" style="justify-content:space-between;">
-          <h2>脱敏运行日志与诊断导出</h2>
-          <div class="row">
-            <button class="sec" id="refreshLogsBtn">刷新日志</button>
-            <button class="sec" id="exportLogsBtn">导出诊断包 (.log)</button>
+          <div class="section">
+            <div class="section-head">
+              <h2 class="section-title">实时性能与缓存</h2>
+              <span id="dirCacheSummary" class="muted-text" style="font-variant-numeric:tabular-nums;"></span>
+            </div>
+            <div class="metrics-grid" id="perfGrid"></div>
           </div>
-        </div>
-        <pre id="logBox" class="logbox">加载中…</pre>
+
+          <div class="section">
+            <div class="section-head">
+              <h2 class="section-title">驱动与 WebDAV</h2>
+              <span id="driverStatusText" class="status-text"></span>
+            </div>
+            <div class="frame">
+              <div class="rows">
+                <div class="row-item" id="driverHintRow" style="display:none;">
+                  <div class="row-main">
+                    <div class="row-title" id="driverHintText"></div>
+                    <div class="row-meta" id="driverCmdWrap"></div>
+                  </div>
+                </div>
+                <div class="row-item">
+                  <div class="row-main">
+                    <div class="row-title">WebDAV 地址</div>
+                    <div class="row-meta"><code class="inline" id="davUrl"></code></div>
+                  </div>
+                  <div class="row-actions">
+                    <button class="icon-btn" id="copyDavUrlBtn" title="复制 WebDAV 地址" aria-label="复制 WebDAV 地址">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="row-item">
+                  <div class="row-main">
+                    <div class="row-title">WebDAV 凭据</div>
+                    <div class="row-meta">
+                      <span>账号 <code class="inline" id="davUser"></code></span>
+                      <span>密码 <code class="inline" id="davPass"></code></span>
+                    </div>
+                  </div>
+                  <div class="row-actions">
+                    <button class="icon-btn" id="copyDavPassBtn" title="复制密码" aria-label="复制密码">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. 挂载点 -->
+        <section id="tab-mounts" class="panel">
+          <div class="page-head">
+            <div class="page-title-wrap">
+              <h1 class="page-title">挂载点</h1>
+              <span id="mountsCount" class="title-count"></span>
+            </div>
+            <div class="head-actions">
+              <button class="btn" id="openNewMountBtn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                新建挂载点
+              </button>
+              <button class="btn btn-primary" id="mountsQuickBtn">一键挂载到本地</button>
+            </div>
+          </div>
+
+          <div id="mountErr" class="err-text" style="display:none;"></div>
+          <div id="mountsContainer"></div>
+        </section>
+
+        <!-- 3. 上传队列 -->
+        <section id="tab-uploads" class="panel">
+          <div class="page-head">
+            <div class="page-title-wrap">
+              <h1 class="page-title">上传队列</h1>
+              <span id="uploadsCount" class="title-count"></span>
+            </div>
+            <div class="head-actions">
+              <span id="uploadSpeedText" class="muted-text" style="font-variant-numeric:tabular-nums;">0 B/s</span>
+              <button class="btn" id="clearUploadsBtn">清空已完成</button>
+            </div>
+          </div>
+
+          <div id="uploadsContainer"></div>
+        </section>
+
+        <!-- 4. 媒体库与 STRM -->
+        <section id="tab-ecosystem" class="panel">
+          <div class="page-head">
+            <div class="page-title-wrap">
+              <h1 class="page-title">媒体库与 STRM</h1>
+            </div>
+            <div class="head-actions">
+              <button class="btn" id="openNewWhBtn">添加 Webhook</button>
+              <button class="btn btn-primary" id="openNewStrmBtn">添加 STRM 任务</button>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <div class="section-title-wrap">
+                <h2 class="section-title">变更通知 Webhook</h2>
+                <span id="whCount" class="title-count"></span>
+              </div>
+            </div>
+            <div id="whContainer"></div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <div class="section-title-wrap">
+                <h2 class="section-title">本地 STRM 镜像</h2>
+                <span id="strmCount" class="title-count"></span>
+              </div>
+            </div>
+            <div id="strmContainer"></div>
+          </div>
+        </section>
+
+        <!-- 5. 设置 -->
+        <section id="tab-settings" class="panel">
+          <div class="page-head">
+            <div class="page-title-wrap">
+              <h1 class="page-title">设置</h1>
+            </div>
+            <div class="head-actions">
+              <span id="settingsMsg" class="muted-text"></span>
+              <button class="btn btn-primary" id="saveSettingsBtn">保存设置</button>
+            </div>
+          </div>
+
+          <!-- 外观与常规 -->
+          <div class="section">
+            <h2 class="section-title">外观与常规</h2>
+            <div class="frame">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">外观主题</div>
+                  <div class="setting-desc">切换页面明暗配色，或跟随系统设置</div>
+                </div>
+                <div class="setting-control">
+                  <div class="segmented" id="themeSegmented" role="radiogroup" aria-label="外观主题">
+                    <button type="button" data-theme-val="system">跟随系统</button>
+                    <button type="button" data-theme-val="light">浅色</button>
+                    <button type="button" data-theme-val="dark">深色</button>
+                  </div>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">开机自启</div>
+                  <div class="setting-desc">登录系统后自动启动 115-mount 服务与自动挂载项</div>
+                </div>
+                <div class="setting-control">
+                  <label class="switch" aria-label="开机自启">
+                    <input type="checkbox" id="autostartChk" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">WebDAV 只读保护</div>
+                  <div class="setting-desc">开启后拒绝所有通过 WebDAV 发起的写入与删除</div>
+                </div>
+                <div class="setting-control">
+                  <label class="switch" aria-label="WebDAV 只读保护">
+                    <input type="checkbox" id="cfgDavRO" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 写入暂存与上传 -->
+          <div class="section">
+            <h2 class="section-title">写入暂存与高速上传</h2>
+            <div class="frame">
+              <div class="setting-row stack">
+                <div class="setting-info">
+                  <div class="setting-name">暂存热缓存目录</div>
+                  <div class="setting-desc">建议指向 NVMe SSD，承接全速写入与上传后热读（修改后重启生效）</div>
+                </div>
+                <input type="text" id="cfgStagingDir" placeholder="留空使用默认缓存路径" />
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">暂存热缓存上限 (GB)</div>
+                  <div class="setting-desc">超出上限时按 LRU 自动淘汰已同步且无占用的冷文件</div>
+                </div>
+                <div class="setting-control">
+                  <input type="number" id="cfgStagingGB" min="1" />
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">并发上传路数</div>
+                  <div class="setting-desc">同时上传的文件数量，建议 1–4（修改后重启生效）</div>
+                </div>
+                <div class="setting-control">
+                  <input type="number" id="cfgUpConc" min="1" max="8" />
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">OSS 分片大小 (MB)</div>
+                  <div class="setting-desc">大文件单分片体积，默认 16 MB</div>
+                </div>
+                <div class="setting-control">
+                  <input type="number" id="cfgUpPartMB" min="1" max="256" />
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">写入防抖窗口 (ms)</div>
+                  <div class="setting-desc">合并高频保存与临时文件原子替换的等待时间</div>
+                </div>
+                <div class="setting-control">
+                  <input type="number" id="cfgUpDebounce" min="0" step="100" />
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">阿里云内网 OSS 上传</div>
+                  <div class="setting-desc">仅在阿里云同地域 ECS 上开启</div>
+                </div>
+                <div class="setting-control">
+                  <label class="switch" aria-label="阿里云内网 OSS 上传">
+                    <input type="checkbox" id="cfgInternalOSS" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 三级读缓存 -->
+          <div class="section">
+            <h2 class="section-title">三级读缓存</h2>
+            <div class="frame">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">L1 内存缓存上限 (MB)</div>
+                </div>
+                <div class="setting-control">
+                  <input type="number" id="cfgMemMB" min="8" />
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">L2 磁盘缓存上限 (MB)</div>
+                  <div class="setting-desc">设为 0 禁用磁盘缓存</div>
+                </div>
+                <div class="setting-control">
+                  <input type="number" id="cfgDiskMB" min="0" />
+                </div>
+              </div>
+              <div class="setting-row stack">
+                <div class="setting-info">
+                  <div class="setting-name">L2 磁盘缓存目录</div>
+                </div>
+                <input type="text" id="cfgDiskDir" placeholder="留空使用默认路径" />
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">分片大小 (KB)</div>
+                </div>
+                <div class="setting-control">
+                  <input type="number" id="cfgChunkKB" min="64" />
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">顺序预读片数</div>
+                </div>
+                <div class="setting-control">
+                  <input type="number" id="cfgAhead" min="0" />
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">目录缓存 TTL (秒)</div>
+                </div>
+                <div class="setting-control">
+                  <input type="number" id="cfgDirTTL" min="1" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 诊断日志 -->
+          <div class="section">
+            <div class="section-head">
+              <h2 class="section-title">运行日志</h2>
+              <div class="head-actions">
+                <button class="icon-btn" id="refreshLogsBtn" title="刷新日志" aria-label="刷新日志">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                </button>
+                <button class="btn" id="exportLogsBtn">导出诊断日志</button>
+              </div>
+            </div>
+            <pre id="logBox" class="logbox scroll-hidden">加载中…</pre>
+          </div>
+
+          <!-- 软件更新（按规范排在设置末尾） -->
+          <div class="section">
+            <h2 class="section-title">软件更新</h2>
+            <div class="frame">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <div class="setting-name">检查更新</div>
+                  <div class="setting-desc" id="settingsUpdateDesc">当前版本加载中…</div>
+                </div>
+                <div class="setting-control">
+                  <button class="btn" id="checkUpdateBtn">检查更新</button>
+                </div>
+              </div>
+              <div class="setting-row stack">
+                <div class="setting-info">
+                  <div class="setting-name">下载镜像前缀</div>
+                  <div class="setting-desc">每行一个前缀，空行表示直连 GitHub</div>
+                </div>
+                <textarea id="cfgMirrors" rows="3"></textarea>
+              </div>
+            </div>
+          </div>
+        </section>
       </div>
-    </section>
+    </main>
   </div>
 
-  <!-- 可视化 115 目录选择弹窗 -->
-  <dialog id="dirDialog">
-    <div class="row" style="justify-content:space-between; margin-bottom:10px;">
-      <strong>选择 115 文件夹</strong>
-      <button class="sec" id="dirCloseBtn">关闭</button>
+  <!-- 弹窗：新建 / 编辑挂载点 -->
+  <dialog id="mountDialog">
+    <div class="dlg-head">
+      <h3 class="dlg-title" id="mountDialogTitle">新建挂载点</h3>
+      <button class="icon-btn" id="mountDlgClose" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
     </div>
-    <div id="dirCrumb" class="muted" style="margin-bottom:8px;">当前：根目录 (0)</div>
-    <div id="dirItems" class="list" style="max-height:300px; overflow:auto; margin-bottom:12px;"></div>
-    <div class="row" style="justify-content:flex-end;">
-      <button id="dirSelectBtn">选定当前目录</button>
+    <div class="dlg-body scroll-hidden">
+      <input type="hidden" id="mEditId" />
+      <div class="field">
+        <label class="field-label" for="mName">名称</label>
+        <input id="mName" type="text" placeholder="如：剪辑素材盘" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="mCid">115 目录 CID</label>
+        <div class="input-group">
+          <input id="mCid" type="text" value="0" />
+          <button type="button" class="group-btn" id="pickDirBtn">选择目录</button>
+        </div>
+        <div class="field-hint">0 表示 115 网盘根目录</div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="mPath">本地挂载路径</label>
+        <input id="mPath" type="text" placeholder="Windows: X: / macOS: /Volumes/115" />
+      </div>
+      <div class="dlg-toggles">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-name">只读防误删锁</div>
+            <div class="setting-desc">关闭后支持本地全速写入与后台秒传/分片上传</div>
+          </div>
+          <label class="switch" aria-label="只读防误删锁">
+            <input type="checkbox" id="mRO" checked />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-name">启动时自动挂载</div>
+          </div>
+          <label class="switch" aria-label="启动时自动挂载">
+            <input type="checkbox" id="mAuto" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>
+      <div id="mountDlgErr" class="err-text"></div>
+    </div>
+    <div class="dlg-foot">
+      <button class="btn btn-ghost" id="mountDlgCancel">取消</button>
+      <button class="btn btn-primary" id="saveMountBtn">保存并挂载</button>
     </div>
   </dialog>
 
+  <!-- 弹窗：可视化 115 目录选择器 -->
+  <dialog id="dirDialog">
+    <div class="dlg-head">
+      <h3 class="dlg-title">选择 115 目录</h3>
+      <button class="icon-btn" id="dirCloseBtn" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="dlg-body scroll-hidden">
+      <div id="dirCrumb" class="muted-text">根目录 (0)</div>
+      <div id="dirErr" class="err-text" style="display:none;"></div>
+      <div class="frame">
+        <div id="dirItems" class="rows"></div>
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button class="btn btn-ghost" id="dirCancelBtn">取消</button>
+      <button class="btn btn-primary" id="dirSelectBtn">选定当前目录</button>
+    </div>
+  </dialog>
+
+  <!-- 弹窗：添加 Webhook -->
+  <dialog id="whDialog">
+    <div class="dlg-head">
+      <h3 class="dlg-title">添加 Webhook</h3>
+      <button class="icon-btn" id="whDlgClose" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="dlg-body scroll-hidden">
+      <div class="form-2col">
+        <div class="field">
+          <label class="field-label" for="whName">名称</label>
+          <input id="whName" type="text" placeholder="如：影盒 NAS" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="whType">服务类型</label>
+          <select id="whType">
+            <option value="yingbox">影盒 (yingbox)</option>
+            <option value="emby">Emby</option>
+            <option value="jellyfin">Jellyfin</option>
+            <option value="generic">通用 Webhook</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="whUrl">服务地址</label>
+        <input id="whUrl" type="text" placeholder="http://127.0.0.1:31480" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="whToken">Token / API Key</label>
+        <input id="whToken" type="text" placeholder="可选" />
+      </div>
+      <div class="form-2col">
+        <div class="field">
+          <label class="field-label" for="whCid">监听 115 CID</label>
+          <input id="whCid" type="text" value="0" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="whMountRoot">媒体库挂载根路径</label>
+          <input id="whMountRoot" type="text" placeholder="/mnt/115" />
+        </div>
+      </div>
+      <div id="whDlgErr" class="err-text"></div>
+    </div>
+    <div class="dlg-foot">
+      <button class="btn btn-ghost" id="whDlgCancel">取消</button>
+      <button class="btn btn-primary" id="addWhBtn">添加</button>
+    </div>
+  </dialog>
+
+  <!-- 弹窗：添加 STRM 任务 -->
+  <dialog id="strmDialog">
+    <div class="dlg-head">
+      <h3 class="dlg-title">添加 STRM 任务</h3>
+      <button class="icon-btn" id="strmDlgClose" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="dlg-body scroll-hidden">
+      <div class="form-2col">
+        <div class="field">
+          <label class="field-label" for="strmName">任务名称</label>
+          <input id="strmName" type="text" placeholder="如：影视 STRM" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="strmCid">源 115 CID</label>
+          <input id="strmCid" type="text" value="0" />
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="strmOut">本地输出目录</label>
+        <input id="strmOut" type="text" placeholder="/mnt/strm 或 D:\strm" />
+      </div>
+      <div class="field">
+        <label class="field-label" for="strmBase">播放基地址</label>
+        <input id="strmBase" type="text" placeholder="留空自动使用本机地址" />
+      </div>
+      <div class="dlg-toggles">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-name">清理孤儿 .strm</div>
+            <div class="setting-desc">同步时移除远端已删除文件对应的本地 .strm</div>
+          </div>
+          <label class="switch" aria-label="清理孤儿 .strm">
+            <input type="checkbox" id="strmClean" checked />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>
+      <div id="strmDlgErr" class="err-text"></div>
+    </div>
+    <div class="dlg-foot">
+      <button class="btn btn-ghost" id="strmDlgCancel">取消</button>
+      <button class="btn btn-primary" id="addStrmBtn">添加</button>
+    </div>
+  </dialog>
+
+  <!-- 弹窗：统一危险操作确认 -->
+  <dialog id="confirmDialog">
+    <div class="dlg-head">
+      <h3 class="dlg-title" id="confirmTitle">确认操作</h3>
+      <button class="icon-btn" id="confirmClose" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="dlg-body">
+      <div id="confirmDesc" style="color:var(--text-secondary);"></div>
+    </div>
+    <div class="dlg-foot">
+      <button class="btn btn-ghost" id="confirmCancel">取消</button>
+      <button class="btn btn-danger" id="confirmOk">确认</button>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
   <script>
     const $ = id => document.getElementById(id);
-    let pollTimer = null, dirStack = [{ cid: '0', name: '根目录' }], settingsLoaded = false;
+    const esc = v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+
+    let pollTimer = null;
+    let toastTimer = null;
+    let dirStack = [{ cid: '0', name: '根目录' }];
+    let settingsLoaded = false;
+    let refreshing = false;
+    let platformName = 'windows';
+    let mountsCache = [];
+    let confirmAction = null;
+
+    const ICONS = {
+      edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>',
+      trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+      folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:17px;height:17px;flex:0 0 auto;color:var(--muted)"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>',
+      arrowLeft: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:17px;height:17px;flex:0 0 auto;color:var(--muted)"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>',
+      emptyDrive: '<svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/></svg>',
+      emptyUpload: '<svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 20h16"/></svg>',
+      emptyBell: '<svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
+      emptyFilm: '<svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m10 9 5 3-5 3V9z"/></svg>'
+    };
+
     const fmt = b => {
-      if (!b) return '0 B';
+      if (!b || b < 0) return '0 B';
       const u = ['B', 'KB', 'MB', 'GB', 'TB'];
       const i = Math.min(u.length - 1, Math.floor(Math.log(Math.max(1, b)) / Math.log(1024)));
       return (b / Math.pow(1024, i)).toFixed(i ? 1 : 0) + ' ' + u[i];
     };
+
+    const pctOf = (used, total) => total > 0 ? Math.min(100, Math.max(0, Math.round((used / total) * 100))) : 0;
+
+    function showToast(msg) {
+      const el = $('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+    }
+
     async function api(path, opts) {
       const res = await fetch(path, opts);
       const data = await res.json().catch(() => ({}));
@@ -285,154 +1766,551 @@
       return data;
     }
 
-    document.querySelectorAll('.tab').forEach(btn => {
-      btn.onclick = () => {
-        document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-        document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-        btn.classList.add('active');
-        $('tab-' + btn.dataset.tab).classList.add('active');
-        if (btn.dataset.tab === 'settings') loadLogs();
-      };
+    // 主题初始化与切换
+    function applyTheme(mode) {
+      const root = document.documentElement;
+      if (mode === 'light' || mode === 'dark') {
+        root.setAttribute('data-theme', mode);
+      } else {
+        root.removeAttribute('data-theme');
+        mode = 'system';
+      }
+      localStorage.setItem('115mount_theme', mode);
+      document.querySelectorAll('#themeSegmented button').forEach(b => {
+        const active = b.dataset.themeVal === mode;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-checked', String(active));
+      });
+    }
+    applyTheme(localStorage.getItem('115mount_theme') || 'system');
+    document.querySelectorAll('#themeSegmented button').forEach(b => {
+      b.onclick = () => applyTheme(b.dataset.themeVal);
     });
 
-    function renderUpdate(u) {
-      if (!u) return;
-      const banner = $('updateBanner'), btn = $('applyUpdateBtn');
+    // 标签切换
+    function switchTab(name) {
+      document.querySelectorAll('.nav-btn').forEach(b => {
+        const active = b.dataset.tab === name;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      document.querySelectorAll('.panel').forEach(p => {
+        p.classList.toggle('active', p.id === 'tab-' + name);
+      });
+      if (name === 'settings') loadLogs();
+    }
+    document.querySelectorAll('.nav-btn').forEach(btn => {
+      btn.onclick = () => switchTab(btn.dataset.tab);
+    });
+    $('sidebarAcctBtn').onclick = () => switchTab('overview');
+
+    // 确认弹窗
+    function askConfirm(title, desc, okLabel, fn) {
+      $('confirmTitle').textContent = title;
+      $('confirmDesc').textContent = desc;
+      $('confirmOk').textContent = okLabel || '确认';
+      confirmAction = fn;
+      $('confirmDialog').showModal();
+    }
+    $('confirmClose').onclick = $('confirmCancel').onclick = () => { confirmAction = null; $('confirmDialog').close(); };
+    $('confirmOk').onclick = async () => {
+      const fn = confirmAction;
+      confirmAction = null;
+      $('confirmDialog').close();
+      if (fn) await fn();
+    };
+
+    function renderUpdate(u, currentVer) {
+      const ver = (u && u.current_version) || currentVer || '';
+      const desc = $('settingsUpdateDesc');
+      const banner = $('updateBanner');
+      const btn = $('applyUpdateBtn');
+
+      if (!u || u.state === 'idle' || u.state === 'up_to_date') {
+        banner.classList.remove('show');
+        desc.textContent = ver ? `当前版本 v${ver}` + (u && u.state === 'up_to_date' ? ' · 已是最新' : '') : '已是最新';
+        return;
+      }
       if (u.state === 'available') {
-        banner.style.display = 'grid';
-        $('updateTitle').textContent = `发现新版本 v${u.latest_version}（当前 v${u.current_version}）`;
-        $('updateMsg').textContent = u.release_notes || '点击立即下载（支持国内镜像回退 + SHA-256 校验）并热重启。';
-        btn.style.display = 'inline-block'; btn.disabled = false;
+        banner.classList.add('show');
+        $('updateTitle').textContent = `发现新版本 v${u.latest_version}（当前 v${ver}）`;
+        $('updateMsg').textContent = u.release_notes || '支持国内镜像回退与 SHA-256 校验，点击自动更新并重启。';
+        btn.style.display = 'inline-flex';
+        btn.disabled = false;
+        desc.textContent = `发现新版本 v${u.latest_version}（当前 v${ver}）`;
       } else if (['downloading', 'installing', 'restarting'].includes(u.state)) {
-        banner.style.display = 'grid';
-        $('updateTitle').textContent = u.state === 'downloading' ? `正在下载更新 (${u.progress}%)…` : '正在校验安装并重启…';
-        $('updateMsg').textContent = '完成后自动恢复连接。';
+        banner.classList.add('show');
+        const msg = u.state === 'downloading' ? `正在下载更新 (${u.progress || 0}%)…` : '正在校验并重启服务…';
+        $('updateTitle').textContent = msg;
+        $('updateMsg').textContent = '完成后页面将自动恢复连接。';
         btn.style.display = 'none';
+        desc.textContent = msg;
       } else if (u.state === 'error' && u.error) {
-        banner.style.display = 'grid';
+        banner.classList.add('show');
         $('updateTitle').textContent = '更新失败';
         $('updateMsg').textContent = u.error;
         btn.style.display = 'none';
-      } else {
-        banner.style.display = 'none';
+        desc.textContent = '更新失败：' + u.error;
       }
     }
 
+    function renderPerf(s) {
+      const c = s.cache || {}, ch = c.chunks || {}, dk = ch.disk || {}, stg = s.staging || {};
+      const upSpeed = s.upload_speed_bps || 0;
+      const l1Rate = (ch.hits + ch.misses) ? ((ch.hits / (ch.hits + ch.misses)) * 100).toFixed(1) + '%' : '-';
+      const l2Rate = (dk.hits + dk.misses) ? ((dk.hits / (dk.hits + dk.misses)) * 100).toFixed(1) + '%' : '-';
+      const dirRate = (c.dir_hits + c.dir_misses) ? ((c.dir_hits / (c.dir_hits + c.dir_misses)) * 100).toFixed(1) + '%' : '-';
+      $('dirCacheSummary').textContent = `目录命中 ${dirRate} · ${c.dirs || 0} 目录 / ${c.urls || 0} 直链`;
+
+      const stgPct = pctOf(stg.used_bytes || 0, stg.max_bytes || 0);
+      const l1Pct = pctOf(ch.used_bytes || 0, ch.budget_bytes || 0);
+      const l2Pct = dk.enabled ? pctOf(dk.used_bytes || 0, dk.max_bytes || 0) : 0;
+
+      $('perfGrid').innerHTML = `
+        <div class="metric-cell">
+          <div class="metric-head">
+            <span class="metric-label">实时吞吐</span>
+            <span class="metric-pct">读 / 写</span>
+          </div>
+          <div class="metric-val">↓ ${fmt(ch.read_bytes_per_sec || 0)}/s &nbsp;·&nbsp; ↑ ${fmt(upSpeed)}/s</div>
+          <div class="metric-sub">活跃读取流 ${ch.active_reads || 0}</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-head">
+            <span class="metric-label">暂存热缓存</span>
+            <span class="metric-pct">${stgPct}%</span>
+          </div>
+          <div class="metric-val">${fmt(stg.used_bytes || 0)} / ${fmt(stg.max_bytes || 0)}</div>
+          <div class="bar"><div class="bar-fill ${stgPct > 85 ? 'warn' : ''}" style="width:${stgPct}%;"></div></div>
+          <div class="metric-sub">${stg.dirty_count || 0} 待传 · ${stg.clean_count || 0} 热缓存${stg.error_count ? ` · ${stg.error_count} 失败` : ''}</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-head">
+            <span class="metric-label">L1 内存缓存</span>
+            <span class="metric-pct">命中 ${l1Rate}</span>
+          </div>
+          <div class="metric-val">${fmt(ch.used_bytes || 0)} / ${fmt(ch.budget_bytes || 0)}</div>
+          <div class="bar"><div class="bar-fill" style="width:${l1Pct}%;"></div></div>
+          <div class="metric-sub">${ch.chunks || 0} 个内存分片</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-head">
+            <span class="metric-label">L2 磁盘缓存</span>
+            <span class="metric-pct">${dk.enabled ? '命中 ' + l2Rate : '已禁用'}</span>
+          </div>
+          <div class="metric-val">${dk.enabled ? `${fmt(dk.used_bytes || 0)} / ${fmt(dk.max_bytes || 0)}` : '未启用'}</div>
+          <div class="bar"><div class="bar-fill" style="width:${l2Pct}%;"></div></div>
+          <div class="metric-sub">${dk.enabled ? '含文件头尾常驻分片' : '可在设置中开启'}</div>
+        </div>
+      `;
+    }
+
+    function renderMounts(s) {
+      mountsCache = s.mounts_config || [];
+      const liveMap = Object.fromEntries(((s.mount && s.mount.mounts) || []).map(x => [x.id, x]));
+      $('mountsCount').textContent = mountsCache.length ? String(mountsCache.length) : '';
+      $('navMountCount').textContent = mountsCache.length ? String(mountsCache.length) : '';
+
+      const box = $('mountsContainer');
+      if (!mountsCache.length) {
+        box.innerHTML = `
+          <div class="empty-state">
+            ${ICONS.emptyDrive}
+            <div class="empty-title">还没有配置挂载点</div>
+            <div class="empty-desc">点击一键挂载会自动安装缺失驱动、分配空闲盘符并以可读写模式挂载到本地。</div>
+            <div class="head-actions" style="margin-top:6px;">
+              <button class="btn btn-primary" id="emptyQuickMountBtn">一键挂载到本地</button>
+              <button class="btn" id="emptyAddMountBtn">自定义新建</button>
+            </div>
+          </div>`;
+        $('emptyQuickMountBtn').onclick = () => triggerQuickMount();
+        $('emptyAddMountBtn').onclick = openNewMountDialog;
+        renderQuickMountButtons(s);
+        return;
+      }
+
+      const frame = document.createElement('div');
+      frame.className = 'frame';
+      const rows = document.createElement('div');
+      rows.className = 'rows';
+
+      mountsCache.forEach(m => {
+        const live = liveMap[m.id] || {};
+        const item = document.createElement('div');
+        item.className = 'row-item';
+
+        const main = document.createElement('div');
+        main.className = 'row-main';
+        main.innerHTML = `
+          <div class="row-title-line">
+            <span class="row-title">${esc(m.name)}</span>
+            <span class="status-text ${live.mounted ? 'ok' : ''}">
+              <span class="dot ${live.mounted ? 'ok' : ''}"></span>${live.mounted ? '已挂载' : '未挂载'}
+            </span>
+            <span class="status-text ${m.read_only ? 'warn' : ''}">${m.read_only ? '只读' : '可读写'}</span>
+          </div>
+          <div class="row-meta">
+            <span>CID ${esc(m.root_cid)}</span>
+            <span>→</span>
+            <code class="inline">${esc(m.mount_point)}</code>
+            ${m.auto_mount ? '<span>· 自动挂载</span>' : ''}
+            ${live.last_error ? `<span class="err-text">${esc(live.last_error)}</span>` : ''}
+          </div>
+        `;
+
+        const actions = document.createElement('div');
+        actions.className = 'row-actions';
+
+        const modeBtn = document.createElement('button');
+        modeBtn.className = 'btn btn-ghost';
+        modeBtn.textContent = m.read_only ? '切到可读写' : '切回只读';
+        modeBtn.onclick = () => toggleMountMode(m.id, !m.read_only);
+        actions.appendChild(modeBtn);
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.className = live.mounted ? 'btn' : 'btn btn-primary';
+        toggleBtn.textContent = live.mounted ? '卸载' : '挂载';
+        toggleBtn.onclick = () => live.mounted ? unmountID(m.id) : mountID(m.id);
+        actions.appendChild(toggleBtn);
+
+        if (live.mounted) {
+          const openBtn = document.createElement('button');
+          openBtn.className = 'btn btn-primary';
+          openBtn.textContent = '打开';
+          openBtn.onclick = () => openMountID(m.id);
+          actions.appendChild(openBtn);
+        }
+
+        const editBtn = document.createElement('button');
+        editBtn.className = 'icon-btn';
+        editBtn.title = '编辑挂载点';
+        editBtn.setAttribute('aria-label', '编辑 ' + m.name);
+        editBtn.innerHTML = ICONS.edit;
+        editBtn.onclick = () => openEditMountDialog(m);
+        actions.appendChild(editBtn);
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'icon-btn danger';
+        delBtn.title = '删除挂载点';
+        delBtn.setAttribute('aria-label', '删除 ' + m.name);
+        delBtn.innerHTML = ICONS.trash;
+        delBtn.onclick = () => askConfirm('删除挂载点', `确定删除「${m.name}」(${m.mount_point}) 吗？如果正在挂载会先安全卸载。`, '删除', () => delMount(m.id));
+        actions.appendChild(delBtn);
+
+        item.appendChild(main);
+        item.appendChild(actions);
+        rows.appendChild(item);
+      });
+
+      frame.appendChild(rows);
+      box.innerHTML = '';
+      box.appendChild(frame);
+    }
+
+    function renderUploads(s) {
+      const stageNames = {
+        queued: '排队中',
+        hashing: '计算摘要',
+        rapid_check: '秒传校验',
+        uploading: '上传中',
+        completing: '落盘确认',
+        done: '已完成',
+        error: '失败',
+        canceled: '已取消'
+      };
+      const ups = s.uploads || [];
+      const activeCount = ups.filter(t => ['queued', 'hashing', 'rapid_check', 'uploading', 'completing'].includes(t.state)).length;
+      $('uploadsCount').textContent = ups.length ? String(ups.length) : '';
+      $('navUploadCount').textContent = activeCount ? String(activeCount) : '';
+      $('uploadSpeedText').textContent = `当前速率 ${fmt(s.upload_speed_bps || 0)}/s`;
+
+      const box = $('uploadsContainer');
+      if (!ups.length) {
+        box.innerHTML = `
+          <div class="empty-state">
+            ${ICONS.emptyUpload}
+            <div class="empty-title">当前没有上传任务</div>
+            <div class="empty-desc">关闭挂载点「只读防误删锁」后，写入本地盘或 WebDAV 的文件会自动在此排队秒传或分片上传。</div>
+          </div>`;
+        return;
+      }
+
+      const frame = document.createElement('div');
+      frame.className = 'frame';
+      const rows = document.createElement('div');
+      rows.className = 'rows';
+
+      ups.forEach(t => {
+        const pct = t.size > 0 ? Math.min(100, Math.round((t.uploaded || 0) * 100 / t.size)) : (t.state === 'done' ? 100 : 0);
+        const active = ['queued', 'hashing', 'rapid_check', 'uploading', 'completing'].includes(t.state);
+        const stateCls = t.state === 'done' ? 'ok' : t.state === 'error' ? 'err' : active ? 'warn' : '';
+
+        const item = document.createElement('div');
+        item.className = 'row-item';
+
+        const main = document.createElement('div');
+        main.className = 'row-main';
+        main.innerHTML = `
+          <div class="row-title-line">
+            <span class="row-title">${esc(t.file_name)}</span>
+            <span class="status-text ${stateCls}">
+              <span class="dot ${stateCls}"></span>${esc(stageNames[t.state] || t.state)}${t.rapid_hit ? ' · 秒传' : ''}
+            </span>
+            ${t.state === 'uploading' && t.speed_bps ? `<span class="muted-text" style="font-variant-numeric:tabular-nums;">${fmt(t.speed_bps)}/s</span>` : ''}
+          </div>
+          <div class="row-meta">
+            <span>${fmt(t.uploaded || 0)} / ${fmt(t.size)} (${pct}%)</span>
+            <span>·</span>
+            <span>CID ${esc(t.parent_cid)}</span>
+            ${t.error ? `<span class="err-text">${esc(t.error)}</span>` : ''}
+          </div>
+          ${(active || t.state === 'done') ? `<div class="bar" style="margin-top:4px;"><div class="bar-fill ${t.state === 'done' ? '' : 'accent'}" style="width:${pct}%;"></div></div>` : ''}
+        `;
+
+        const actions = document.createElement('div');
+        actions.className = 'row-actions';
+        if (active) {
+          const cancelBtn = document.createElement('button');
+          cancelBtn.className = 'btn btn-ghost';
+          cancelBtn.textContent = '取消';
+          cancelBtn.onclick = () => cancelUpload(t.id);
+          actions.appendChild(cancelBtn);
+        }
+        if (t.state === 'error' || t.state === 'canceled') {
+          const retryBtn = document.createElement('button');
+          retryBtn.className = 'btn';
+          retryBtn.textContent = '重试';
+          retryBtn.onclick = () => retryUpload(t.id);
+          actions.appendChild(retryBtn);
+        }
+
+        item.appendChild(main);
+        item.appendChild(actions);
+        rows.appendChild(item);
+      });
+
+      frame.appendChild(rows);
+      box.innerHTML = '';
+      box.appendChild(frame);
+    }
+
+    function renderWebhooks(s) {
+      const whRes = Object.fromEntries((s.webhook_results || []).map(r => [r.webhook_id, r]));
+      const whs = s.webhooks || [];
+      $('whCount').textContent = whs.length ? String(whs.length) : '';
+      const box = $('whContainer');
+
+      if (!whs.length) {
+        box.innerHTML = `
+          <div class="empty-state">
+            ${ICONS.emptyBell}
+            <div class="empty-title">暂无 Webhook 配置</div>
+            <div class="empty-desc">网盘目录变更时可自动通知影盒、Emby 或 Jellyfin 局部刷新媒体库。</div>
+            <button class="btn" id="emptyAddWhBtn" style="margin-top:4px;">添加 Webhook</button>
+          </div>`;
+        $('emptyAddWhBtn').onclick = () => $('openNewWhBtn').click();
+        return;
+      }
+
+      const frame = document.createElement('div');
+      frame.className = 'frame';
+      const rows = document.createElement('div');
+      rows.className = 'rows';
+
+      whs.forEach(w => {
+        const r = whRes[w.id];
+        const item = document.createElement('div');
+        item.className = 'row-item';
+
+        const main = document.createElement('div');
+        main.className = 'row-main';
+        main.innerHTML = `
+          <div class="row-title-line">
+            <span class="row-title">${esc(w.name)}</span>
+            <span class="muted-text">${esc(w.type)}</span>
+          </div>
+          <div class="row-meta">
+            <span>${esc(w.url)}</span>
+            <span>· CID ${esc(w.root_cid)}</span>
+            ${r ? (r.ok ? `<span class="ok-text">· 最近推送 ${r.sent} 条</span>` : `<span class="err-text">· ${esc(r.error)}</span>`) : ''}
+          </div>
+        `;
+
+        const actions = document.createElement('div');
+        actions.className = 'row-actions';
+        const testBtn = document.createElement('button');
+        testBtn.className = 'btn btn-ghost';
+        testBtn.textContent = '测试通知';
+        testBtn.onclick = () => testWh(w.id);
+        actions.appendChild(testBtn);
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'icon-btn danger';
+        delBtn.title = '删除 Webhook';
+        delBtn.setAttribute('aria-label', '删除 ' + w.name);
+        delBtn.innerHTML = ICONS.trash;
+        delBtn.onclick = () => askConfirm('删除 Webhook', `确定移除「${w.name}」吗？`, '删除', () => delWh(w.id));
+        actions.appendChild(delBtn);
+
+        item.appendChild(main);
+        item.appendChild(actions);
+        rows.appendChild(item);
+      });
+
+      frame.appendChild(rows);
+      box.innerHTML = '';
+      box.appendChild(frame);
+    }
+
+    function renderStrm(s) {
+      const strmRep = Object.fromEntries((s.strm_reports || []).map(r => [r.task_id, r]));
+      const strms = s.strm_tasks || [];
+      $('strmCount').textContent = strms.length ? String(strms.length) : '';
+      const box = $('strmContainer');
+
+      if (!strms.length) {
+        box.innerHTML = `
+          <div class="empty-state">
+            ${ICONS.emptyFilm}
+            <div class="empty-title">暂无 STRM 镜像任务</div>
+            <div class="empty-desc">将 115 影视目录生成为本地 .strm 文件，供媒体服务器零带宽快速扫库。</div>
+            <button class="btn" id="emptyAddStrmBtn" style="margin-top:4px;">添加 STRM 任务</button>
+          </div>`;
+        $('emptyAddStrmBtn').onclick = () => $('openNewStrmBtn').click();
+        return;
+      }
+
+      const frame = document.createElement('div');
+      frame.className = 'frame';
+      const rows = document.createElement('div');
+      rows.className = 'rows';
+
+      strms.forEach(t => {
+        const r = strmRep[t.id];
+        const item = document.createElement('div');
+        item.className = 'row-item';
+
+        const main = document.createElement('div');
+        main.className = 'row-main';
+        main.innerHTML = `
+          <div class="row-title-line">
+            <span class="row-title">${esc(t.name)}</span>
+          </div>
+          <div class="row-meta">
+            <span>CID ${esc(t.root_cid)}</span>
+            <span>→</span>
+            <code class="inline">${esc(t.output_dir)}</code>
+            ${r ? `<span>· 新增 ${r.created} / 跳过 ${r.skipped} / 清理 ${r.removed} (${r.duration_ms}ms)</span>` : ''}
+          </div>
+        `;
+
+        const actions = document.createElement('div');
+        actions.className = 'row-actions';
+        const syncBtn = document.createElement('button');
+        syncBtn.className = 'btn';
+        syncBtn.textContent = '立即生成';
+        syncBtn.onclick = () => syncStrm(t.id);
+        actions.appendChild(syncBtn);
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'icon-btn danger';
+        delBtn.title = '删除 STRM 任务';
+        delBtn.setAttribute('aria-label', '删除 ' + t.name);
+        delBtn.innerHTML = ICONS.trash;
+        delBtn.onclick = () => askConfirm('删除 STRM 任务', `确定移除「${t.name}」吗？不会删除已生成的本地文件。`, '删除', () => delStrm(t.id));
+        actions.appendChild(delBtn);
+
+        item.appendChild(main);
+        item.appendChild(actions);
+        rows.appendChild(item);
+      });
+
+      frame.appendChild(rows);
+      box.innerHTML = '';
+      box.appendChild(frame);
+    }
+
     async function refresh() {
+      if (refreshing) return;
+      refreshing = true;
       try {
         const s = await api('/api/status');
-        $('verTag').textContent = 'v' + (s.version || '0.2.0');
+        platformName = (s.mount && s.mount.platform) || 'windows';
+        $('verTag').textContent = 'v' + (s.version || '0.3.0');
         $('autostartChk').checked = !!s.autostart;
-        renderUpdate(s.update);
+        renderUpdate(s.update, s.version);
 
         if (s.throttle && s.throttle.active) {
-          $('throttleBanner').style.display = 'grid';
+          $('throttleBanner').classList.add('show');
           $('throttleMsg').textContent = `${s.throttle.reason || '请求受限'}（已自动暂停后台预读，退避至 ${new Date(s.throttle.backoff_until).toLocaleTimeString()}）`;
         } else {
-          $('throttleBanner').style.display = 'none';
+          $('throttleBanner').classList.remove('show');
         }
 
-        const badge = $('loginBadge');
+        renderDriverInstall(s);
+        renderQuickMountButtons(s);
+
+        // 账号与空间
+        const dot = $('sidebarDot');
         if (s.logged_in) {
-          badge.className = 'badge ok';
-          badge.textContent = '已登录 · ' + (s.user_name || s.user_id || '115');
+          const name = s.user_name || s.user_id || '115 用户';
+          dot.className = 'dot ok';
+          $('sidebarAcctName').textContent = name;
+          $('sidebarAcctSub').textContent = s.space ? `剩余 ${fmt(s.space.remain)}` : '已连接';
+
+          $('accountSignedIn').style.display = 'flex';
           $('loginBox').style.display = 'none';
-          const sp = s.space ? ` · 剩余 ${fmt(s.space.remain)} / ${fmt(s.space.total)}` : '';
-          $('accountBox').innerHTML = `<span>${s.user_name || s.user_id}${sp}</span><button class="sec" id="logoutBtn">退出登录</button>`;
-          $('logoutBtn').onclick = async () => { await api('/api/logout', { method: 'POST' }); refresh(); };
+          $('acctDisplayName').textContent = name;
+          $('accountActions').innerHTML = '<button class="btn btn-ghost" id="logoutBtn">退出登录</button>';
+          $('logoutBtn').onclick = () => askConfirm('退出 115 账号', '退出会同时卸载所有挂载点并清空本地会话缓存，确定继续？', '退出登录', async () => {
+            await api('/api/logout', { method: 'POST' });
+            showToast('已退出登录');
+            refresh();
+          });
+
+          if (s.space && s.space.total > 0) {
+            const used = Math.max(0, s.space.total - s.space.remain);
+            const usedPct = pctOf(used, s.space.total);
+            $('acctSpaceText').textContent = `已用 ${usedPct}%`;
+            $('acctSpaceBarWrap').style.display = 'flex';
+            $('acctSpaceBar').style.width = usedPct + '%';
+            $('acctSpaceUsed').textContent = `已用 ${fmt(used)} / ${fmt(s.space.total)}`;
+            $('acctSpaceRemain').textContent = `剩余 ${fmt(s.space.remain)}`;
+          } else {
+            $('acctSpaceText').textContent = '已登录';
+            $('acctSpaceBarWrap').style.display = 'none';
+          }
         } else {
-          badge.className = 'badge warn';
-          badge.textContent = '未登录';
-          $('accountBox').innerHTML = '<span class="muted">请先扫码或导入 Cookie</span>';
+          dot.className = 'dot warn';
+          $('sidebarAcctName').textContent = '未登录';
+          $('sidebarAcctSub').textContent = '点击前往登录';
+          $('accountSignedIn').style.display = 'none';
           $('loginBox').style.display = 'grid';
+          $('accountActions').innerHTML = '';
         }
 
-        const c = s.cache, ch = c.chunks, dk = ch.disk || {};
-        const l1Rate = (ch.hits + ch.misses) ? ((ch.hits / (ch.hits + ch.misses)) * 100).toFixed(1) + '%' : '-';
-        const l2Rate = (dk.hits + dk.misses) ? ((dk.hits / (dk.hits + dk.misses)) * 100).toFixed(1) + '%' : '-';
-        const dirRate = (c.dir_hits + c.dir_misses) ? ((c.dir_hits / (c.dir_hits + c.dir_misses)) * 100).toFixed(1) + '%' : '-';
-        $('perfGrid').innerHTML = `
-          <div class="stat"><div class="k">实时读取速率</div><div class="v">${fmt(ch.read_bytes_per_sec)}/s (${ch.active_reads} 流)</div></div>
-          <div class="stat"><div class="k">L1 内存缓存</div><div class="v">${fmt(ch.used_bytes)} / ${fmt(ch.budget_bytes)} (${l1Rate})</div></div>
-          <div class="stat"><div class="k">L2 磁盘缓存 (含头尾常驻)</div><div class="v">${dk.enabled ? `${fmt(dk.used_bytes)} / ${fmt(dk.max_bytes)} (${l2Rate})` : '已禁用'}</div></div>
-          <div class="stat"><div class="k">目录 SWR 缓存</div><div class="v">${dirRate} (${c.dirs} 目录 / ${c.urls} 直链)</div></div>
-        `;
+        renderPerf(s);
 
-        const drv = s.mount.driver || {};
-        $('driverBox').innerHTML = `
-          <span class="badge ${drv.installed ? 'ok' : 'warn'}">${drv.name || s.mount.platform}: ${drv.installed ? '已就绪' : '未安装'}</span>
-          <span style="margin-left:8px;">${drv.hint || ''}</span>
-          ${drv.install_cmd ? ` <code style="margin-left:6px;">${drv.install_cmd}</code>` : ''}
-        `;
-        $('davUrl').textContent = s.webdav_url;
-        $('davUser').textContent = s.webdav_user;
-        $('davPass').textContent = s.webdav_pass;
+        // 驱动与 WebDAV
+        const drv = (s.mount && s.mount.driver) || {};
+        const drvEl = $('driverStatusText');
+        drvEl.className = 'status-text ' + (drv.installed ? 'ok' : 'warn');
+        drvEl.innerHTML = `<span class="dot ${drv.installed ? 'ok' : 'warn'}"></span>${esc(drv.name || platformName)} · ${drv.installed ? '已就绪' : '未安装'}`;
+        if (drv.hint || drv.install_cmd) {
+          $('driverHintRow').style.display = 'flex';
+          $('driverHintText').textContent = drv.hint || '本地挂载驱动提示';
+          $('driverCmdWrap').innerHTML = drv.install_cmd ? `<code class="inline">${esc(drv.install_cmd)}</code>` : '';
+        } else {
+          $('driverHintRow').style.display = 'none';
+        }
+        $('davUrl').textContent = s.webdav_url || '';
+        $('davUser').textContent = s.webdav_user || '';
+        $('davPass').textContent = s.webdav_pass || '';
 
-        // 挂载点列表
-        const liveMap = Object.fromEntries((s.mount.mounts || []).map(x => [x.id, x]));
-        const mList = s.mounts_config || [];
-        $('mountsList').innerHTML = mList.length ? mList.map(m => {
-          const live = liveMap[m.id] || {};
-          return `<div class="item">
-            <div>
-              <strong>${m.name}</strong> <span class="badge ${live.mounted ? 'ok' : ''}">${live.mounted ? '已挂载' : '未挂载'}</span>
-              <span class="badge">${m.read_only ? '只读' : '可读写'}</span>
-              <div class="muted">CID: ${m.root_cid} → <code>${m.mount_point}</code> ${live.last_error ? `<span class="err">${live.last_error}</span>` : ''}</div>
-            </div>
-            <div class="row">
-              ${live.mounted
-                ? `<button class="danger" onclick="unmountID('${m.id}')">卸载</button>`
-                : `<button onclick="mountID('${m.id}')">挂载</button>`}
-              <button class="sec" onclick="delMount('${m.id}')">删除</button>
-            </div>
-          </div>`;
-        }).join('') : '<div class="muted">暂无挂载点，请在上方添加并挂载。</div>';
-
-        // 上传队列
-        const ups = s.uploads || [];
-        $('uploadsList').innerHTML = ups.length ? ups.map(t => `
-          <div class="item">
-            <div>
-              <strong>${t.file_name}</strong> <span class="badge ${t.state === 'done' ? 'ok' : t.state === 'error' ? 'err' : ''}">${t.state}${t.rapid_hit ? ' · 秒传' : ''}</span>
-              <div class="muted">${fmt(t.size)} · 目标 CID ${t.parent_cid} ${t.error ? `<span class="err">${t.error}</span>` : ''}</div>
-            </div>
-            ${t.state === 'error' ? `<button class="sec" onclick="retryUpload('${t.id}')">重试</button>` : ''}
-          </div>
-        `).join('') : '<div class="muted">当前没有上传任务。</div>';
-
-        // Webhook 列表
-        const whRes = Object.fromEntries((s.webhook_results || []).map(r => [r.webhook_id, r]));
-        const whs = s.webhooks || [];
-        $('whList').innerHTML = whs.length ? whs.map(w => {
-          const r = whRes[w.id];
-          return `<div class="item">
-            <div>
-              <strong>${w.name}</strong> <span class="badge">${w.type}</span>
-              <div class="muted">${w.url} (CID ${w.root_cid}) ${r ? (r.ok ? `· 最近推送 ${r.sent} 条` : `· <span class="err">${r.error}</span>`) : ''}</div>
-            </div>
-            <div class="row">
-              <button class="sec" onclick="testWh('${w.id}')">测试通知</button>
-              <button class="danger" onclick="delWh('${w.id}')">删除</button>
-            </div>
-          </div>`;
-        }).join('') : '<div class="muted">暂无 Webhook 配置。</div>';
-
-        // STRM 列表
-        const strmRep = Object.fromEntries((s.strm_reports || []).map(r => [r.task_id, r]));
-        const strms = s.strm_tasks || [];
-        $('strmList').innerHTML = strms.length ? strms.map(t => {
-          const r = strmRep[t.id];
-          return `<div class="item">
-            <div>
-              <strong>${t.name}</strong>
-              <div class="muted">CID ${t.root_cid} → <code>${t.output_dir}</code> ${r ? `· 新增 ${r.created} / 跳过 ${r.skipped} / 清理 ${r.removed} (${r.duration_ms}ms)` : ''}</div>
-            </div>
-            <div class="row">
-              <button onclick="syncStrm('${t.id}')">立即生成</button>
-              <button class="danger" onclick="delStrm('${t.id}')">删除</button>
-            </div>
-          </div>`;
-        }).join('') : '<div class="muted">暂无 STRM 任务。</div>';
+        renderMounts(s);
+        renderUploads(s);
+        renderWebhooks(s);
+        renderStrm(s);
 
         if (!settingsLoaded && s.config) {
           settingsLoaded = true;
@@ -442,120 +2320,470 @@
           $('cfgChunkKB').value = s.config.chunk_size_kb;
           $('cfgAhead').value = s.config.read_ahead_chunks;
           $('cfgDirTTL').value = s.config.dir_cache_ttl_sec;
+          $('cfgStagingDir').value = s.config.staging_dir || '';
+          $('cfgStagingGB').value = s.config.staging_max_gb || 50;
+          $('cfgUpConc').value = s.config.upload_concurrency || 2;
+          $('cfgUpPartMB').value = s.config.upload_part_mb || 16;
+          $('cfgUpDebounce').value = s.config.upload_debounce_ms ?? 2000;
+          $('cfgInternalOSS').checked = !!s.config.use_internal_oss;
           $('cfgDavRO').checked = !!s.webdav_read_only;
           $('cfgMirrors').value = (s.config.update_mirrors || ['']).join('\n');
-          if (!$('mPath').value) $('mPath').value = s.mount.platform === 'windows' ? 'X:' : '/Volumes/115';
         }
-      } catch {}
-    }
-
-    async function loadDirPicker(cid) {
-      const data = await api('/api/dirs?cid=' + encodeURIComponent(cid));
-      const cur = dirStack[dirStack.length - 1];
-      $('dirCrumb').textContent = '当前：' + dirStack.map(x => x.name).join(' / ') + ` (${cur.cid})`;
-      let html = '';
-      if (dirStack.length > 1) {
-        html += `<div class="item" style="cursor:pointer;" onclick="dirUp()"><strong>⬅ 返回上级</strong></div>`;
+      } catch {
+      } finally {
+        refreshing = false;
       }
-      html += (data.dirs || []).map(d => `<div class="item" style="cursor:pointer;" onclick="dirInto('${d.id}','${d.name.replace(/'/g, '')}')"><span>📁 ${d.name}</span><span class="muted">CID ${d.id}</span></div>`).join('') || '<div class="muted">该目录下无子文件夹</div>';
-      $('dirItems').innerHTML = html;
     }
-    window.dirInto = (cid, name) => { dirStack.push({ cid, name }); loadDirPicker(cid); };
-    window.dirUp = () => { dirStack.pop(); loadDirPicker(dirStack[dirStack.length - 1].cid); };
-    $('pickDirBtn').onclick = async () => { dirStack = [{ cid: '0', name: '根目录' }]; $('dirDialog').showModal(); await loadDirPicker('0'); };
-    $('dirCloseBtn').onclick = () => $('dirDialog').close();
-    $('dirSelectBtn').onclick = () => { $('mCid').value = dirStack[dirStack.length - 1].cid; $('dirDialog').close(); };
 
-    window.mountID = async id => { $('mountErr').textContent = ''; try { await api(`/api/mounts/${id}/mount`, { method: 'POST' }); refresh(); } catch (e) { $('mountErr').textContent = e.message; } };
-    window.unmountID = async id => { await api(`/api/mounts/${id}/unmount`, { method: 'POST' }); refresh(); };
-    window.delMount = async id => { await api(`/api/mounts/${id}`, { method: 'DELETE' }); refresh(); };
-    window.retryUpload = async id => { await api(`/api/uploads/${id}/retry`, { method: 'POST' }); refresh(); };
-    window.testWh = async id => { try { await api(`/api/webhooks/${id}/test`, { method: 'POST' }); refresh(); } catch (e) { alert(e.message); } };
-    window.delWh = async id => { await api(`/api/webhooks/${id}`, { method: 'DELETE' }); refresh(); };
-    window.syncStrm = async id => { try { await api(`/api/strm/${id}/sync`, { method: 'POST' }); refresh(); } catch (e) { alert(e.message); } };
-    window.delStrm = async id => { await api(`/api/strm/${id}`, { method: 'DELETE' }); refresh(); };
-
-    $('addMountBtn').onclick = async () => {
-      $('mountErr').textContent = '';
+    // 复制工具
+    async function copyText(text, label) {
       try {
-        const saved = await api('/api/mounts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-          name: $('mName').value || '115 网盘', root_cid: $('mCid').value || '0',
-          mount_point: $('mPath').value, read_only: $('mRO').checked, auto_mount: $('mAuto').checked
-        }) });
-        await api(`/api/mounts/${saved.id}/mount`, { method: 'POST' });
+        await navigator.clipboard.writeText(text);
+        showToast(`已复制${label}`);
+      } catch {
+        showToast('复制失败，请手动选中复制');
+      }
+    }
+    $('copyDavUrlBtn').onclick = () => copyText($('davUrl').textContent, ' WebDAV 地址');
+    $('copyDavPassBtn').onclick = () => copyText($('davPass').textContent, ' WebDAV 密码');
+
+    // 挂载点弹窗与操作
+    function openNewMountDialog() {
+      $('mEditId').value = '';
+      $('mName').value = '';
+      $('mCid').value = '0';
+      $('mPath').value = platformName === 'windows' ? 'X:' : '/Volumes/115';
+      $('mRO').checked = true;
+      $('mAuto').checked = false;
+      $('mountDlgErr').textContent = '';
+      $('mountDialogTitle').textContent = '新建挂载点';
+      $('saveMountBtn').textContent = '保存并挂载';
+      $('mountDialog').showModal();
+    }
+    function openEditMountDialog(m) {
+      $('mEditId').value = m.id;
+      $('mName').value = m.name;
+      $('mCid').value = m.root_cid;
+      $('mPath').value = m.mount_point;
+      $('mRO').checked = !!m.read_only;
+      $('mAuto').checked = !!m.auto_mount;
+      $('mountDlgErr').textContent = '';
+      $('mountDialogTitle').textContent = '编辑挂载点';
+      $('saveMountBtn').textContent = '保存修改';
+      $('mountDialog').showModal();
+    }
+    $('openNewMountBtn').onclick = openNewMountDialog;
+    $('mountDlgClose').onclick = $('mountDlgCancel').onclick = () => $('mountDialog').close();
+
+    $('saveMountBtn').onclick = async () => {
+      $('mountDlgErr').textContent = '';
+      try {
+        const editId = $('mEditId').value;
+        const saved = await api('/api/mounts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: editId || undefined,
+            name: $('mName').value.trim() || '115 网盘',
+            root_cid: $('mCid').value.trim() || '0',
+            mount_point: $('mPath').value.trim(),
+            read_only: $('mRO').checked,
+            auto_mount: $('mAuto').checked
+          })
+        });
+        if (!editId) {
+          await api(`/api/mounts/${saved.id}/mount`, { method: 'POST' });
+          showToast('已保存并挂载');
+        } else {
+          showToast('已保存修改（已挂载项重挂生效）');
+        }
+        $('mountDialog').close();
         refresh();
-      } catch (e) { $('mountErr').textContent = e.message; refresh(); }
+      } catch (e) {
+        $('mountDlgErr').textContent = e.message;
+      }
     };
+
+    let quickBusy = false;
+    let lastDriverState = '';
+    let quickSyncErr = '';
+
+    function renderDriverInstall(s) {
+      const di = s.driver_install || {};
+      const banner = $('driverInstallBanner');
+      const retryBtn = $('driverInstallRetryBtn');
+      const state = di.state || 'idle';
+
+      if (lastDriverState && lastDriverState !== 'done' && state === 'done') {
+        quickSyncErr = '';
+        showToast(di.message || '驱动安装完成并已挂载');
+      }
+      lastDriverState = state;
+
+      if (state === 'installing' || state === 'mounting') {
+        quickSyncErr = '';
+        banner.className = 'notice info show';
+        $('driverInstallTitle').textContent = state === 'installing' ? '正在自动安装 WinFsp 驱动…' : '驱动已就绪，正在挂载到本地…';
+        $('driverInstallMsg').textContent = di.message || '请在系统权限提示框中点击允许，完成后会自动挂载并打开目录。';
+        retryBtn.style.display = 'none';
+      } else if ((state === 'error' && di.error) || quickSyncErr) {
+        banner.className = 'notice warn show';
+        $('driverInstallTitle').textContent = state === 'error' ? '自动安装驱动未完成' : '一键挂载未完成';
+        $('driverInstallMsg').textContent = (state === 'error' && di.error) ? di.error : quickSyncErr;
+        retryBtn.style.display = 'inline-flex';
+      } else {
+        banner.classList.remove('show');
+      }
+    }
+
+    function renderQuickMountButtons(s) {
+      const liveMounts = (s.mount && s.mount.mounts) || [];
+      const activeMount = liveMounts.find(x => x.mounted);
+      const di = s.driver_install || {};
+      const installing = di.state === 'installing' || di.state === 'mounting';
+
+      const applyBtn = (btn) => {
+        if (!btn) return;
+        if (!s.logged_in) {
+          btn.disabled = true;
+          btn.textContent = '请先登录 115';
+          btn.onclick = () => switchTab('overview');
+          return;
+        }
+        if (installing || quickBusy) {
+          btn.disabled = true;
+          btn.textContent = di.state === 'mounting' ? '正在挂载…' : (installing ? '正在安装驱动…' : '正在挂载…');
+          return;
+        }
+        btn.disabled = false;
+        if (activeMount) {
+          btn.textContent = `打开 ${activeMount.mount_point}`;
+          btn.onclick = () => openMountID(activeMount.id);
+        } else {
+          btn.textContent = '一键挂载到本地';
+          btn.onclick = () => triggerQuickMount();
+        }
+      };
+
+      applyBtn($('quickMountBtn'));
+      applyBtn($('mountsQuickBtn'));
+      applyBtn($('emptyQuickMountBtn'));
+    }
+
+    async function triggerQuickMount() {
+      if (quickBusy) return;
+      quickBusy = true;
+      quickSyncErr = '';
+      setMountErr('');
+      const btns = [$('quickMountBtn'), $('mountsQuickBtn'), $('emptyQuickMountBtn')].filter(Boolean);
+      btns.forEach(b => { b.disabled = true; b.textContent = '正在处理…'; });
+      try {
+        const res = await api('/api/mount/quick', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ read_only: false, open_folder: true })
+        });
+        if (res.state === 'installing_driver') {
+          showToast('正在安装 WinFsp，请在权限弹窗中点允许，完成后自动挂载');
+        } else {
+          showToast(`已挂载到 ${res.mount_point}`);
+        }
+      } catch (e) {
+        quickSyncErr = e.message;
+        setMountErr(e.message);
+        showToast(e.message);
+      } finally {
+        quickBusy = false;
+        refresh();
+      }
+    }
+
+    async function openMountID(id) {
+      try {
+        await api(`/api/mounts/${encodeURIComponent(id)}/open`, { method: 'POST' });
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    $('driverInstallRetryBtn').onclick = () => triggerQuickMount();
+
+    function setMountErr(msg) {
+      const el = $('mountErr');
+      if (msg) { el.textContent = msg; el.style.display = 'block'; }
+      else { el.textContent = ''; el.style.display = 'none'; }
+    }
+    async function mountID(id) { setMountErr(''); try { await api(`/api/mounts/${id}/mount`, { method: 'POST' }); showToast('挂载成功'); refresh(); } catch (e) { setMountErr(e.message); } }
+    async function unmountID(id) { setMountErr(''); try { await api(`/api/mounts/${id}/unmount`, { method: 'POST' }); showToast('已卸载'); refresh(); } catch (e) { setMountErr(e.message); } }
+    async function delMount(id) { setMountErr(''); try { await api(`/api/mounts/${id}`, { method: 'DELETE' }); showToast('已删除挂载点'); refresh(); } catch (e) { setMountErr(e.message); } }
+    async function toggleMountMode(id, ro) {
+      setMountErr('');
+      try {
+        await api(`/api/mounts/${id}/mode`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ read_only: ro }) });
+        showToast(ro ? '已切换为只读模式' : '已切换为可读写模式');
+        refresh();
+      } catch (e) {
+        setMountErr(e.message);
+        refresh();
+      }
+    }
+
+    // 115 目录选择弹窗
+    async function loadDirPicker(cid) {
+      $('dirErr').style.display = 'none';
+      const box = $('dirItems');
+      box.innerHTML = '<div class="row-item"><span class="muted-text">加载目录中…</span></div>';
+      try {
+        const data = await api('/api/dirs?cid=' + encodeURIComponent(cid));
+        const cur = dirStack[dirStack.length - 1];
+        $('dirCrumb').textContent = dirStack.map(x => x.name).join(' / ') + ` (${cur.cid})`;
+        box.innerHTML = '';
+        if (dirStack.length > 1) {
+          const up = document.createElement('div');
+          up.className = 'row-item clickable';
+          up.innerHTML = `<div style="display:flex;align-items:center;gap:10px;">${ICONS.arrowLeft}<span class="row-title">返回上级</span></div>`;
+          up.onclick = () => { dirStack.pop(); loadDirPicker(dirStack[dirStack.length - 1].cid); };
+          box.appendChild(up);
+        }
+        const dirs = data.dirs || [];
+        if (!dirs.length) {
+          const empty = document.createElement('div');
+          empty.className = 'row-item';
+          empty.innerHTML = '<span class="muted-text">该目录下没有子文件夹</span>';
+          box.appendChild(empty);
+          return;
+        }
+        dirs.forEach(d => {
+          const el = document.createElement('div');
+          el.className = 'row-item clickable';
+          el.innerHTML = `<div style="display:flex;align-items:center;gap:10px;min-width:0;">${ICONS.folder}<span class="row-title">${esc(d.name)}</span></div><span class="muted-text">CID ${esc(d.id)}</span>`;
+          el.onclick = () => { dirStack.push({ cid: d.id, name: d.name }); loadDirPicker(d.id); };
+          box.appendChild(el);
+        });
+      } catch (e) {
+        box.innerHTML = '';
+        $('dirErr').textContent = e.message;
+        $('dirErr').style.display = 'block';
+      }
+    }
+    $('pickDirBtn').onclick = () => {
+      dirStack = [{ cid: '0', name: '根目录' }];
+      $('dirDialog').showModal();
+      loadDirPicker('0');
+    };
+    $('dirCloseBtn').onclick = $('dirCancelBtn').onclick = () => $('dirDialog').close();
+    $('dirSelectBtn').onclick = () => {
+      $('mCid').value = dirStack[dirStack.length - 1].cid;
+      $('dirDialog').close();
+    };
+
+    // 上传操作
+    async function retryUpload(id) { try { await api(`/api/uploads/${id}/retry`, { method: 'POST' }); showToast('已重新排队'); refresh(); } catch (e) { showToast(e.message); } }
+    async function cancelUpload(id) { try { await api(`/api/uploads/${id}/cancel`, { method: 'POST' }); showToast('已取消任务'); refresh(); } catch (e) { showToast(e.message); } }
+    $('clearUploadsBtn').onclick = async () => { try { await api('/api/uploads/clear', { method: 'POST' }); showToast('已清理完成项'); refresh(); } catch (e) { showToast(e.message); } };
+
+    // Webhook 弹窗与操作
+    $('openNewWhBtn').onclick = () => {
+      $('whName').value = '';
+      $('whUrl').value = '';
+      $('whToken').value = '';
+      $('whCid').value = '0';
+      $('whMountRoot').value = '';
+      $('whDlgErr').textContent = '';
+      $('whDialog').showModal();
+    };
+    $('whDlgClose').onclick = $('whDlgCancel').onclick = () => $('whDialog').close();
     $('addWhBtn').onclick = async () => {
-      await api('/api/webhooks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-        name: $('whName').value || $('whType').value, type: $('whType').value, url: $('whUrl').value,
-        token: $('whToken').value, root_cid: $('whCid').value || '0', mount_root: $('whMountRoot').value, enabled: true
-      }) });
-      refresh();
-    };
-    $('addStrmBtn').onclick = async () => {
-      await api('/api/strm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-        name: $('strmName').value || 'STRM', root_cid: $('strmCid').value || '0',
-        output_dir: $('strmOut').value, base_url: $('strmBase').value, clean_orphans: $('strmClean').checked, enabled: true
-      }) });
-      refresh();
-    };
-    $('saveSettingsBtn').onclick = async () => {
+      $('whDlgErr').textContent = '';
       try {
-        await api('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-          cache_budget_mb: +$('cfgMemMB').value, disk_cache_mb: +$('cfgDiskMB').value,
-          disk_cache_dir: $('cfgDiskDir').value, chunk_size_kb: +$('cfgChunkKB').value,
-          read_ahead_chunks: +$('cfgAhead').value, dir_cache_ttl_sec: +$('cfgDirTTL').value,
-          webdav_read_only: $('cfgDavRO').checked,
-          update_mirrors: $('cfgMirrors').value.split('\n').map(s => s.trim())
-        }) });
-        $('settingsMsg').textContent = '已保存并热生效';
-        setTimeout(() => $('settingsMsg').textContent = '', 2500);
+        await api('/api/webhooks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: $('whName').value.trim() || $('whType').value,
+            type: $('whType').value,
+            url: $('whUrl').value.trim(),
+            token: $('whToken').value.trim(),
+            root_cid: $('whCid').value.trim() || '0',
+            mount_root: $('whMountRoot').value.trim(),
+            enabled: true
+          })
+        });
+        $('whDialog').close();
+        showToast('已添加 Webhook');
         refresh();
-      } catch (e) { $('settingsMsg').textContent = e.message; }
+      } catch (e) {
+        $('whDlgErr').textContent = e.message;
+      }
+    };
+    async function testWh(id) { try { await api(`/api/webhooks/${id}/test`, { method: 'POST' }); showToast('测试通知已发送'); refresh(); } catch (e) { showToast(e.message); } }
+    async function delWh(id) { try { await api(`/api/webhooks/${id}`, { method: 'DELETE' }); showToast('已删除 Webhook'); refresh(); } catch (e) { showToast(e.message); } }
+
+    // STRM 弹窗与操作
+    $('openNewStrmBtn').onclick = () => {
+      $('strmName').value = '';
+      $('strmCid').value = '0';
+      $('strmOut').value = '';
+      $('strmBase').value = '';
+      $('strmClean').checked = true;
+      $('strmDlgErr').textContent = '';
+      $('strmDialog').showModal();
+    };
+    $('strmDlgClose').onclick = $('strmDlgCancel').onclick = () => $('strmDialog').close();
+    $('addStrmBtn').onclick = async () => {
+      $('strmDlgErr').textContent = '';
+      try {
+        await api('/api/strm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: $('strmName').value.trim() || 'STRM',
+            root_cid: $('strmCid').value.trim() || '0',
+            output_dir: $('strmOut').value.trim(),
+            base_url: $('strmBase').value.trim(),
+            clean_orphans: $('strmClean').checked,
+            enabled: true
+          })
+        });
+        $('strmDialog').close();
+        showToast('已添加 STRM 任务');
+        refresh();
+      } catch (e) {
+        $('strmDlgErr').textContent = e.message;
+      }
+    };
+    async function syncStrm(id) { try { await api(`/api/strm/${id}/sync`, { method: 'POST' }); showToast('STRM 同步完成'); refresh(); } catch (e) { showToast(e.message); } }
+    async function delStrm(id) { try { await api(`/api/strm/${id}`, { method: 'DELETE' }); showToast('已删除 STRM 任务'); refresh(); } catch (e) { showToast(e.message); } }
+
+    // 设置保存、自启、更新、日志
+    $('saveSettingsBtn').onclick = async () => {
+      $('settingsMsg').textContent = '';
+      try {
+        await api('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            cache_budget_mb: +$('cfgMemMB').value,
+            disk_cache_mb: +$('cfgDiskMB').value,
+            disk_cache_dir: $('cfgDiskDir').value,
+            chunk_size_kb: +$('cfgChunkKB').value,
+            read_ahead_chunks: +$('cfgAhead').value,
+            dir_cache_ttl_sec: +$('cfgDirTTL').value,
+            staging_dir: $('cfgStagingDir').value,
+            staging_max_gb: +$('cfgStagingGB').value,
+            upload_concurrency: +$('cfgUpConc').value,
+            upload_part_mb: +$('cfgUpPartMB').value,
+            upload_debounce_ms: +$('cfgUpDebounce').value,
+            use_internal_oss: $('cfgInternalOSS').checked,
+            webdav_read_only: $('cfgDavRO').checked,
+            update_mirrors: $('cfgMirrors').value.split('\n').map(s => s.trim())
+          })
+        });
+        showToast('设置已保存');
+        $('settingsMsg').textContent = '已生效（目录与并发路数需重启）';
+        setTimeout(() => $('settingsMsg').textContent = '', 3500);
+        refresh();
+      } catch (e) {
+        $('settingsMsg').textContent = e.message;
+      }
     };
 
     async function loadLogs() {
-      const d = await api('/api/logs');
-      $('logBox').textContent = (d.entries || []).join('\n') || '暂无日志';
+      try {
+        const d = await api('/api/logs');
+        $('logBox').textContent = (d.entries || []).join('\n') || '暂无日志';
+      } catch {
+        $('logBox').textContent = '日志加载失败';
+      }
     }
     $('refreshLogsBtn').onclick = loadLogs;
     $('exportLogsBtn').onclick = () => { location.href = '/api/logs/export'; };
 
     $('autostartChk').onchange = async e => {
-      try { await api('/api/autostart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: e.target.checked }) }); } catch { refresh(); }
+      try {
+        await api('/api/autostart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: e.target.checked }) });
+        showToast(e.target.checked ? '已开启开机自启' : '已关闭开机自启');
+      } catch {
+        refresh();
+      }
     };
+
     $('checkUpdateBtn').onclick = async () => {
-      $('checkUpdateBtn').disabled = true; $('checkUpdateBtn').textContent = '检查中…';
+      const btn = $('checkUpdateBtn');
+      btn.disabled = true;
+      btn.textContent = '检查中…';
       try {
         const u = await api('/api/update/check', { method: 'POST' });
         renderUpdate(u);
-        if (u.state === 'up_to_date') { $('checkUpdateBtn').textContent = '已是最新'; setTimeout(() => { $('checkUpdateBtn').textContent = '检查更新'; $('checkUpdateBtn').disabled = false; }, 2000); return; }
-      } catch {}
-      $('checkUpdateBtn').textContent = '检查更新'; $('checkUpdateBtn').disabled = false;
+        if (u.state === 'up_to_date') showToast('当前已是最新版本');
+      } catch (e) {
+        showToast('检查更新失败：' + e.message);
+      } finally {
+        btn.textContent = '检查更新';
+        btn.disabled = false;
+      }
     };
-    $('applyUpdateBtn').onclick = async () => { $('applyUpdateBtn').disabled = true; try { await api('/api/update/apply', { method: 'POST' }); } catch (e) { $('updateMsg').textContent = e.message; } refresh(); };
+
+    $('applyUpdateBtn').onclick = async () => {
+      $('applyUpdateBtn').disabled = true;
+      try { await api('/api/update/apply', { method: 'POST' }); }
+      catch (e) { $('updateMsg').textContent = e.message; }
+      refresh();
+    };
+
+    // 扫码 & Cookie 登录
     $('qrBtn').onclick = async () => {
-      $('authErr').textContent = ''; clearInterval(pollTimer);
+      $('authErr').textContent = '';
+      clearInterval(pollTimer);
       try {
         const t = await api('/api/login/qr/start', { method: 'POST' });
-        $('qrImg').src = t.image_url; $('qrWrap').style.display = 'block'; $('qrStatus').textContent = '请使用 115 App 扫码确认…';
+        $('qrImg').src = t.image_url;
+        $('qrWrap').classList.add('show');
+        $('qrStatus').textContent = '请使用 115 App 扫码确认…';
         pollTimer = setInterval(async () => {
           try {
             const p = await api('/api/login/qr/poll');
             if (p.status === 'scanned') $('qrStatus').textContent = '已扫码，请在手机上确认…';
-            if (p.status === 'confirmed') { clearInterval(pollTimer); $('qrWrap').style.display = 'none'; $('qrStatus').textContent = ''; refresh(); }
-            if (p.status === 'expired' || p.status === 'canceled') { clearInterval(pollTimer); $('qrStatus').textContent = '二维码已失效，请重新生成'; }
+            if (p.status === 'confirmed') {
+              clearInterval(pollTimer);
+              $('qrWrap').classList.remove('show');
+              showToast('登录成功');
+              refresh();
+            }
+            if (p.status === 'expired' || p.status === 'canceled') {
+              clearInterval(pollTimer);
+              $('qrStatus').textContent = '二维码已失效，请重新生成';
+            }
           } catch {}
         }, 2000);
-      } catch (e) { $('authErr').textContent = e.message; }
+      } catch (e) {
+        $('authErr').textContent = e.message;
+      }
     };
+
     $('cookieBtn').onclick = async () => {
       $('authErr').textContent = '';
-      try { await api('/api/login/cookie', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookie: $('cookieInput').value }) }); $('cookieInput').value = ''; refresh(); }
-      catch (e) { $('authErr').textContent = e.message; }
+      try {
+        await api('/api/login/cookie', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cookie: $('cookieInput').value })
+        });
+        $('cookieInput').value = '';
+        showToast('Cookie 导入成功');
+        refresh();
+      } catch (e) {
+        $('authErr').textContent = e.message;
+      }
     };
-    $('clearCacheBtn').onclick = async () => { await api('/api/cache/clear', { method: 'POST' }); refresh(); };
+
+    $('refreshNowBtn').onclick = async () => { await refresh(); showToast('已刷新'); };
+    $('clearCacheBtn').onclick = () => askConfirm('清空全部缓存', '将清空内存分片、磁盘缓存与目录缓存，不影响本地待上传文件。确定继续？', '清空缓存', async () => {
+      await api('/api/cache/clear', { method: 'POST' });
+      showToast('缓存已清空');
+      refresh();
+    });
+
     refresh();
     setInterval(refresh, 3000);
   </script>

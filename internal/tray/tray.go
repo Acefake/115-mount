@@ -7,6 +7,7 @@ import (
 	"log"
 	"os/exec"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/systray"
@@ -25,13 +26,14 @@ var iconICO []byte
 
 // App 持有系统托盘需要交互的核心组件。
 type App struct {
-	Version   string
-	AdminURL  string
-	Store     *config.Store
-	Mounter   *mount.Manager
-	Updater   *updater.Updater
-	AutoOpen  bool
-	OnCleanup func()
+	Version      string
+	AdminURL     string
+	Store        *config.Store
+	Mounter      *mount.Manager
+	Updater      *updater.Updater
+	AutoOpen     bool
+	OnQuickMount func() (string, error)
+	OnCleanup    func()
 }
 
 // Run 启动系统托盘主循环（macOS 需在主线程调用）。
@@ -108,16 +110,38 @@ func (a *App) onReady() {
 		}()
 	}
 
+	var mounting atomic.Bool
 	go func() {
 		ticker := time.NewTicker(4 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				refreshMountItems()
+				if !mounting.Load() {
+					refreshMountItems()
+				}
 			case <-mOpen.ClickedCh:
 				_ = OpenBrowser(a.AdminURL)
 			case <-mMount.ClickedCh:
+				if a.OnQuickMount != nil {
+					if !mounting.CompareAndSwap(false, true) {
+						continue
+					}
+					mMount.Disable()
+					mMount.SetTitle("正在挂载…")
+					go func() {
+						defer mounting.Store(false)
+						state, err := a.OnQuickMount()
+						if err != nil {
+							log.Printf("[tray] 一键挂载失败: %v", err)
+							_ = OpenBrowser(a.AdminURL)
+						} else if state == "installing_driver" {
+							_ = OpenBrowser(a.AdminURL)
+						}
+						refreshMountItems()
+					}()
+					continue
+				}
 				cfg := a.Store.Get()
 				if cfg.MountPoint == "" {
 					_ = OpenBrowser(a.AdminURL)

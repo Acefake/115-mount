@@ -34,7 +34,7 @@ func DetectDriver() DriverInfo {
 			InstallCmd: "brew install --cask macfuse",
 		}
 	case "windows":
-		if exists(`C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll`) || exists(`C:\Program Files\WinFsp\bin\winfsp-x64.dll`) {
+		if detectWinFspInstalled() {
 			return DriverInfo{Platform: "windows", Installed: true, Name: "WinFsp", Hint: "WinFsp 已就绪"}
 		}
 		return DriverInfo{

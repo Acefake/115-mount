@@ -181,6 +181,54 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request, rel string) 
 	if dstRel == "" {
 		dstRel = "/"
 	}
+	dstRel = vfs.CleanPath(dstRel)
+	if st := s.fs.Staging(); st != nil {
+		oldParent, oldErr := s.fs.Resolve(r.Context(), path.Dir(rel))
+		newParent, newErr := s.fs.Resolve(r.Context(), path.Dir(dstRel))
+		if oldErr == nil && newErr == nil && oldParent.Entry.IsDir && newParent.Entry.IsDir {
+			oldName := path.Base(rel)
+			newName := path.Base(dstRel)
+			if se, ok := st.Lookup(oldParent.Entry.ID, oldName); ok && !se.Deleted && se.Materialized {
+				if se.State == vfs.StagedClean && se.RemoteID != "" && !strings.HasPrefix(se.RemoteID, "staged:") {
+					if err := s.writableFS().RenameOrMove(r.Context(), rel, dstRel); err != nil {
+						s.writeErr(w, err)
+						return
+					}
+					renamed, _, _ := st.Rename(oldParent.Entry.ID, oldName, newParent.Entry.ID, newName, se.RemoteID)
+					st.MarkClean(renamed.ID, renamed.Generation, se.RemoteID, se.RemotePick)
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				var dstRemoteID string
+				if entries, lErr := s.fs.API().ListDir(r.Context(), newParent.Entry.ID); lErr == nil {
+					for _, e := range entries {
+						if !e.IsDir && e.Name == newName {
+							dstRemoteID = e.ID
+							break
+						}
+					}
+				}
+				oldTaskID := se.UploadTaskID
+				renamed, replacedTaskID, renOK := st.Rename(oldParent.Entry.ID, oldName, newParent.Entry.ID, newName, dstRemoteID)
+				if renOK {
+					if s.uploads != nil {
+						s.uploads.CancelByStagedID(renamed.ID)
+						if oldTaskID != "" {
+							_ = s.uploads.Cancel(oldTaskID)
+						}
+						if replacedTaskID != "" {
+							_ = s.uploads.Cancel(replacedTaskID)
+						}
+						if renamed.OpenWriters == 0 && renamed.State == vfs.StagedDirty {
+							s.uploads.EnqueueStaged(renamed, true)
+						}
+					}
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			}
+		}
+	}
 	if err := s.writableFS().RenameOrMove(r.Context(), rel, dstRel); err != nil {
 		s.writeErr(w, err)
 		return
@@ -189,6 +237,31 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request, rel string) 
 }
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, rel string) {
+	if st := s.fs.Staging(); st != nil {
+		if parent, err := s.fs.Resolve(r.Context(), path.Dir(rel)); err == nil && parent.Entry.IsDir {
+			name := path.Base(rel)
+			if se, ok := st.Remove(parent.Entry.ID, name); ok {
+				if s.uploads != nil {
+					s.uploads.CancelByStagedID(se.ID)
+				}
+				if se.RemoteID == "" || strings.HasPrefix(se.RemoteID, "staged:") {
+					remoteExists := false
+					if entries, lErr := s.fs.API().ListDir(r.Context(), parent.Entry.ID); lErr == nil {
+						for _, e := range entries {
+							if !e.IsDir && e.Name == name {
+								remoteExists = true
+								break
+							}
+						}
+					}
+					if !remoteExists {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+				}
+			}
+		}
+	}
 	if err := s.writableFS().Delete(r.Context(), rel); err != nil {
 		s.writeErr(w, err)
 		return
@@ -206,6 +279,47 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, rel string) {
 		s.writeErr(w, vfs.ErrNotFound)
 		return
 	}
+	fileName := path.Base(rel)
+
+	// 优先写入共享 StagingStore：先落临时文件，完整传输完成后再原子替换，避免断连损坏现有文件。
+	if st := s.fs.Staging(); st != nil {
+		var remoteID string
+		if existing, err := s.fs.Resolve(r.Context(), rel); err == nil {
+			if existing.Entry.IsDir {
+				http.Error(w, "目标路径是文件夹", http.StatusMethodNotAllowed)
+				return
+			}
+			if !strings.HasPrefix(existing.Entry.ID, "staged:") {
+				remoteID = existing.Entry.ID
+			}
+		}
+		tmpFile, err := os.CreateTemp(st.Dir(), ".dav-put-*.tmp")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		tmpPath := tmpFile.Name()
+		n, copyErr := io.Copy(tmpFile, r.Body)
+		_ = tmpFile.Close()
+		if copyErr != nil {
+			_ = os.Remove(tmpPath)
+			http.Error(w, copyErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		se, replacedTaskID, err := st.ReplaceFromFile(parent.Entry.ID, fileName, remoteID, tmpPath, n)
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if replacedTaskID != "" {
+			_ = s.uploads.Cancel(replacedTaskID)
+		}
+		s.uploads.EnqueueStaged(se, true)
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+
 	tmpDir := filepath.Join(os.TempDir(), "115-mount-staging")
 	_ = os.MkdirAll(tmpDir, 0o700)
 	tmpFile, err := os.CreateTemp(tmpDir, "dav-upload-*")
@@ -220,7 +334,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, rel string) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.uploads.Enqueue(parent.Entry.ID, path.Base(rel), tmpFile.Name(), n)
+	s.uploads.Enqueue(parent.Entry.ID, fileName, tmpFile.Name(), n)
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -267,7 +381,7 @@ func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, rel stri
 
 	resps := []davResponse{s.entryResponse(node.Path, node.Entry)}
 	if node.Entry.IsDir && depth != "0" {
-		children, err := s.fs.API().ListDir(ctx, node.Entry.ID)
+		children, err := s.fs.List(ctx, node.Path)
 		if err != nil {
 			s.writeErr(w, err)
 			return
@@ -350,9 +464,9 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, rel string) {
 	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
 
 	seeker := &vfsReadSeeker{
-		ctx:   ctx,
-		fs:    s.fs,
-		entry: entry,
+		ctx:  ctx,
+		fs:   s.fs,
+		node: node,
 	}
 	http.ServeContent(w, r, entry.Name, entry.ModTime, seeker)
 }
@@ -385,20 +499,20 @@ func encodeDAVPath(p string) string {
 type vfsReadSeeker struct {
 	ctx    context.Context
 	fs     *vfs.FS
-	entry  provider.Entry
+	node   vfs.Node
 	offset int64
 }
 
 func (v *vfsReadSeeker) Read(p []byte) (int, error) {
-	if v.offset >= v.entry.Size {
+	if v.offset >= v.node.Entry.Size {
 		return 0, io.EOF
 	}
-	n, err := v.fs.ReadAt(v.ctx, v.entry, p, v.offset)
+	n, err := v.fs.ReadAtNode(v.ctx, v.node, p, v.offset)
 	v.offset += int64(n)
 	if err != nil {
 		return n, err
 	}
-	if n == 0 && v.offset >= v.entry.Size {
+	if n == 0 && v.offset >= v.node.Entry.Size {
 		return 0, io.EOF
 	}
 	return n, nil
@@ -412,7 +526,7 @@ func (v *vfsReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		next = v.offset + offset
 	case io.SeekEnd:
-		next = v.entry.Size + offset
+		next = v.node.Entry.Size + offset
 	default:
 		return 0, errors.New("无效的 seek whence")
 	}

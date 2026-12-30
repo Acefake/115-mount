@@ -6,10 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ func fuseSupported() bool {
 
 // MountSpec 按规格挂载一个本地盘符/目录，支持多挂载点与独立只读锁。
 func (m *Manager) MountSpec(spec Spec) error {
+	spec.MountPoint = NormalizeMountPoint(spec.MountPoint)
 	if spec.MountPoint == "" {
 		return errors.New("请先填写挂载路径（macOS 如 /Volumes/115，Windows 如 X:）")
 	}
@@ -37,6 +39,12 @@ func (m *Manager) MountSpec(spec Spec) error {
 	}
 	if spec.RootCID == "" {
 		spec.RootCID = "0"
+	}
+	// 在触碰 cgofuse 前必须先确认驱动已安装，防止 Windows 下 cgofuse 的 sync.Once
+	// 把 winfsp DLL 永久缓存为 nil，导致装完驱动后无法在同一进程内直接挂载。
+	if drv := DetectDriver(); !drv.Installed {
+		m.recordErr(spec.ID, drv.Hint)
+		return fmt.Errorf("%w: %s", ErrDriverMissing, drv.Hint)
 	}
 
 	m.mu.Lock()
@@ -65,30 +73,41 @@ func (m *Manager) MountSpec(spec Spec) error {
 	if spec.ReadOnly {
 		opts = append(opts, "-o", "ro")
 	}
+	// 可读写挂载缩短内核元数据缓存至 1s，避免资源管理器/剪辑软件看到旧大小或假 ENOENT。
+	attrTimeout := "60"
+	entryTimeout := "60"
+	negTimeout := "15"
+	winTimeout := "60000"
+	if !spec.ReadOnly {
+		attrTimeout = "1"
+		entryTimeout = "1"
+		negTimeout = "1"
+		winTimeout = "1000"
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		opts = append(opts,
 			"-o", "local",
 			"-o", "noappledouble",
 			"-o", "noapplexattr",
-			"-o", "attr_timeout=60",
-			"-o", "entry_timeout=60",
-			"-o", "negative_timeout=15",
+			"-o", "attr_timeout="+attrTimeout,
+			"-o", "entry_timeout="+entryTimeout,
+			"-o", "negative_timeout="+negTimeout,
 		)
 	case "windows":
 		opts = append(opts,
-			"-o", "FileInfoTimeout=60000",
-			"-o", "DirInfoTimeout=60000",
-			"-o", "VolumeInfoTimeout=60000",
+			"-o", "FileInfoTimeout="+winTimeout,
+			"-o", "DirInfoTimeout="+winTimeout,
+			"-o", "VolumeInfoTimeout="+winTimeout,
 			"-o", "ThreadCount=16",
 		)
 	case "linux":
 		opts = append(opts,
 			"-o", "default_permissions",
 			"-o", "kernel_cache",
-			"-o", "attr_timeout=60",
-			"-o", "entry_timeout=60",
-			"-o", "negative_timeout=15",
+			"-o", "attr_timeout="+attrTimeout,
+			"-o", "entry_timeout="+entryTimeout,
+			"-o", "negative_timeout="+negTimeout,
 			"-o", "max_readahead=16777216",
 		)
 	}
@@ -96,6 +115,11 @@ func (m *Manager) MountSpec(spec Spec) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer func() {
+			if r := recover(); r != nil {
+				m.recordErr(spec.ID, fmt.Sprintf("挂载驱动异常: %v", r))
+			}
+		}()
 		ok := host.Mount(spec.MountPoint, opts)
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -112,7 +136,7 @@ func (m *Manager) MountSpec(spec Spec) error {
 	select {
 	case <-done:
 		m.mu.Lock()
-		errMsg := m.records[spec.ID].lastErr
+		errMsg := rec.lastErr
 		m.mu.Unlock()
 		if errMsg == "" {
 			errMsg = "挂载立即退出，请确认挂载点未被占用且已安装对应驱动"
@@ -186,34 +210,57 @@ func (c *cgofuseActive) Unmount() error {
 }
 
 type openHandle struct {
-	entry     provider.Entry
-	writeFile *os.File
-	tempPath  string
-	parentCID string
-	fileName  string
-	size      int64
+	mu           sync.Mutex
+	isWrite      bool
+	stagedID     string
+	localPath    string
+	file         *os.File
+	entry        provider.Entry // 远端/初始元信息
+	parentCID    string
+	fileName     string
+	size         int64
+	modTime      time.Time
+	materialized bool
+	dirty        bool
 }
 
 type fuseFS struct {
 	fuse.FileSystemBase
-	vfs     *vfs.FS
-	uploads *upload.Queue
-	mu      sync.Mutex
-	nextFH  uint64
-	handles map[uint64]*openHandle
-	uid     uint32
-	gid     uint32
+	vfs      *vfs.FS
+	uploads  *upload.Queue
+	mu       sync.Mutex
+	nextFH   uint64
+	handles  map[uint64]*openHandle
+	matLocks map[string]*sync.Mutex
+	uid      uint32
+	gid      uint32
 }
 
 func newFuseFS(v *vfs.FS, uploads *upload.Queue) *fuseFS {
 	return &fuseFS{
-		vfs:     v,
-		uploads: uploads,
-		nextFH:  1,
-		handles: make(map[uint64]*openHandle),
-		uid:     uint32(os.Getuid()),
-		gid:     uint32(os.Getgid()),
+		vfs:      v,
+		uploads:  uploads,
+		nextFH:   1,
+		handles:  make(map[uint64]*openHandle),
+		matLocks: make(map[string]*sync.Mutex),
+		uid:      uint32(os.Getuid()),
+		gid:      uint32(os.Getgid()),
 	}
+}
+
+func (f *fuseFS) matLock(stagedID string) *sync.Mutex {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lk, ok := f.matLocks[stagedID]
+	if !ok {
+		lk = &sync.Mutex{}
+		f.matLocks[stagedID] = lk
+	}
+	return lk
+}
+
+func (f *fuseFS) staging() *vfs.StagingStore {
+	return f.vfs.Staging()
 }
 
 func (f *fuseFS) fillStat(stat *fuse.Stat_t, entry provider.Entry) {
@@ -245,20 +292,128 @@ func (f *fuseFS) fillStat(stat *fuse.Stat_t, entry provider.Entry) {
 	stat.Ctim = ts
 }
 
-func (f *fuseFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
-	if fh != ^uint64(0) {
-		f.mu.Lock()
-		h, ok := f.handles[fh]
-		f.mu.Unlock()
-		if ok {
-			if h.writeFile != nil {
-				st := provider.Entry{Name: h.fileName, Size: h.size, ModTime: time.Now()}
-				f.fillStat(stat, st)
-				return 0
+func (f *fuseFS) allocHandle(h *openHandle) uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fh := f.nextFH
+	f.nextFH++
+	f.handles[fh] = h
+	return fh
+}
+
+func (f *fuseFS) getHandle(fh uint64) (*openHandle, bool) {
+	if fh == ^uint64(0) {
+		return nil, false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	h, ok := f.handles[fh]
+	return h, ok
+}
+
+func (f *fuseFS) ensureMaterialized(h *openHandle) error {
+	h.mu.Lock()
+	stagedID := h.stagedID
+	already := h.materialized
+	h.mu.Unlock()
+	if already {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.file == nil && h.localPath != "" {
+			fp, err := os.OpenFile(h.localPath, os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				return err
 			}
-			f.fillStat(stat, h.entry)
-			return 0
+			h.file = fp
 		}
+		return nil
+	}
+
+	// 对同一 stagedID 的物化过程串行化，防止多个 O_RDWR 句柄并发时后者 O_TRUNC 抹除先写者数据。
+	if stagedID != "" {
+		lk := f.matLock(stagedID)
+		lk.Lock()
+		defer lk.Unlock()
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.materialized {
+		if h.file == nil && h.localPath != "" {
+			fp, err := os.OpenFile(h.localPath, os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				return err
+			}
+			h.file = fp
+		}
+		return nil
+	}
+	if st := f.staging(); st != nil && h.stagedID != "" {
+		if cur, ok := st.GetByID(h.stagedID); ok && cur.Materialized {
+			fp, err := os.OpenFile(cur.LocalPath, os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				return err
+			}
+			h.file = fp
+			h.localPath = cur.LocalPath
+			h.size = cur.Size
+			h.materialized = true
+			return nil
+		}
+	}
+	if h.file == nil {
+		fp, err := os.OpenFile(h.localPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		h.file = fp
+	}
+	// 仅在真正修改远端已有文件时流式拉取内容到本地暂存盘（Lazy CoW）。
+	if h.entry.PickCode != "" && h.entry.Size > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		const bufSize = 4 << 20
+		buf := make([]byte, bufSize)
+		var off int64
+		for off < h.entry.Size {
+			toRead := h.entry.Size - off
+			if toRead > int64(len(buf)) {
+				toRead = int64(len(buf))
+			}
+			n, err := f.vfs.ReadAt(ctx, h.entry, buf[:toRead], off)
+			if n > 0 {
+				if _, wErr := h.file.WriteAt(buf[:n], off); wErr != nil {
+					return wErr
+				}
+				off += int64(n)
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return err
+			}
+			if n == 0 {
+				break
+			}
+		}
+		h.size = off
+	}
+	h.materialized = true
+	if st := f.staging(); st != nil && h.stagedID != "" {
+		st.MarkMaterialized(h.stagedID, h.size)
+	}
+	return nil
+}
+
+func (f *fuseFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
+	if h, ok := f.getHandle(fh); ok {
+		h.mu.Lock()
+		stEntry := h.entry
+		stEntry.Size = h.size
+		if !h.modTime.IsZero() {
+			stEntry.ModTime = h.modTime
+		}
+		h.mu.Unlock()
+		f.fillStat(stat, stEntry)
+		return 0
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -274,12 +429,76 @@ func (f *fuseFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 }
 
 func (f *fuseFS) Open(p string, flags int) (int, uint64) {
-	if flags&(fuse.O_WRONLY|fuse.O_RDWR|fuse.O_CREAT|fuse.O_TRUNC|fuse.O_APPEND) != 0 {
+	wantWrite := flags&(fuse.O_WRONLY|fuse.O_RDWR|fuse.O_CREAT|fuse.O_TRUNC|fuse.O_APPEND) != 0
+	if wantWrite {
 		if f.vfs.ReadOnly() {
 			return -fuse.EROFS, ^uint64(0)
 		}
-		return f.Create(p, flags, 0o644)
+		if flags&fuse.O_TRUNC != 0 {
+			return f.Create(p, flags, 0o644)
+		}
+		clean := vfs.CleanPath(p)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		node, err := f.vfs.Resolve(ctx, clean)
+		if err != nil {
+			if errors.Is(err, vfs.ErrNotFound) {
+				if flags&fuse.O_CREAT != 0 {
+					return f.Create(p, flags, 0o644)
+				}
+				return -fuse.ENOENT, ^uint64(0)
+			}
+			return -fuse.EIO, ^uint64(0)
+		}
+		if node.Entry.IsDir {
+			return -fuse.EISDIR, ^uint64(0)
+		}
+		st := f.staging()
+		if st == nil {
+			return f.Create(p, flags, 0o644)
+		}
+		// 如果已在暂存视图且物化，直接复用本地文件，避免丢内容。
+		if se, ok := st.Lookup(node.ParentCID, node.Entry.Name); ok && !se.Deleted && se.Materialized {
+			se, err = st.CreateOrReplace(node.ParentCID, node.Entry.Name, se.RemoteID, false)
+			if err != nil {
+				return -fuse.EIO, ^uint64(0)
+			}
+			fp, err := os.OpenFile(se.LocalPath, os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				st.CloseWriter(se.ID)
+				return -fuse.EIO, ^uint64(0)
+			}
+			return 0, f.allocHandle(&openHandle{
+				isWrite:      true,
+				stagedID:     se.ID,
+				localPath:    se.LocalPath,
+				file:         fp,
+				entry:        node.Entry,
+				parentCID:    node.ParentCID,
+				fileName:     node.Entry.Name,
+				size:         se.Size,
+				modTime:      se.ModTime,
+				materialized: true,
+			})
+		}
+		// 远端已有文件以 O_RDWR/O_WRONLY 打开（未 O_TRUNC）：使用 Lazy CoW，未真实写入前不拉取远端。
+		se, err := st.BeginLazyCopy(node.ParentCID, node.Entry.Name, node.Entry)
+		if err != nil {
+			return -fuse.EIO, ^uint64(0)
+		}
+		return 0, f.allocHandle(&openHandle{
+			isWrite:      true,
+			stagedID:     se.ID,
+			localPath:    se.LocalPath,
+			entry:        node.Entry,
+			parentCID:    node.ParentCID,
+			fileName:     node.Entry.Name,
+			size:         node.Entry.Size,
+			modTime:      node.Entry.ModTime,
+			materialized: se.Materialized,
+		})
 	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	node, err := f.vfs.Resolve(ctx, p)
@@ -292,17 +511,34 @@ func (f *fuseFS) Open(p string, flags int) (int, uint64) {
 	if node.Entry.IsDir {
 		return -fuse.EISDIR, ^uint64(0)
 	}
-	f.mu.Lock()
-	fh := f.nextFH
-	f.nextFH++
-	f.handles[fh] = &openHandle{entry: node.Entry}
-	f.mu.Unlock()
-	return 0, fh
+	h := &openHandle{
+		entry:     node.Entry,
+		parentCID: node.ParentCID,
+		fileName:  node.Entry.Name,
+		size:      node.Entry.Size,
+		modTime:   node.Entry.ModTime,
+	}
+	if st := f.staging(); st != nil {
+		if se, ok := st.Lookup(node.ParentCID, node.Entry.Name); ok && !se.Deleted && se.Materialized {
+			if pinned, ok := st.OpenReader(se.ID); ok {
+				h.stagedID = pinned.ID
+				h.localPath = pinned.LocalPath
+				h.size = pinned.Size
+				h.modTime = pinned.ModTime
+				h.materialized = true
+			}
+		}
+	}
+	return 0, f.allocHandle(h)
 }
 
 func (f *fuseFS) Create(p string, _ int, _ uint32) (int, uint64) {
 	if f.vfs.ReadOnly() || f.uploads == nil {
 		return -fuse.EROFS, ^uint64(0)
+	}
+	st := f.staging()
+	if st == nil {
+		return -fuse.EIO, ^uint64(0)
 	}
 	clean := vfs.CleanPath(p)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -311,40 +547,242 @@ func (f *fuseFS) Create(p string, _ int, _ uint32) (int, uint64) {
 	if err != nil || !parent.Entry.IsDir {
 		return -fuse.ENOENT, ^uint64(0)
 	}
-	tmpDir := filepath.Join(os.TempDir(), "115-mount-staging")
-	_ = os.MkdirAll(tmpDir, 0o700)
-	tmpFile, err := os.CreateTemp(tmpDir, "upload-*")
+	fileName := path.Base(clean)
+	var remoteID string
+	if existing, err := f.vfs.Resolve(ctx, clean); err == nil {
+		if existing.Entry.IsDir {
+			return -fuse.EISDIR, ^uint64(0)
+		}
+		if !strings.HasPrefix(existing.Entry.ID, "staged:") {
+			remoteID = existing.Entry.ID
+		}
+	}
+	se, err := st.CreateOrReplace(parent.Entry.ID, fileName, remoteID, true)
 	if err != nil {
 		return -fuse.EIO, ^uint64(0)
 	}
-	f.mu.Lock()
-	fh := f.nextFH
-	f.nextFH++
-	f.handles[fh] = &openHandle{
-		writeFile: tmpFile,
-		tempPath:  tmpFile.Name(),
-		parentCID: parent.Entry.ID,
-		fileName:  path.Base(clean),
+	fp, err := os.OpenFile(se.LocalPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		st.CloseWriter(se.ID)
+		return -fuse.EIO, ^uint64(0)
 	}
-	f.mu.Unlock()
-	return 0, fh
+	return 0, f.allocHandle(&openHandle{
+		isWrite:      true,
+		stagedID:     se.ID,
+		localPath:    se.LocalPath,
+		file:         fp,
+		entry:        se.ToProviderEntry(),
+		parentCID:    parent.Entry.ID,
+		fileName:     fileName,
+		size:         0,
+		modTime:      se.ModTime,
+		materialized: true,
+		dirty:        true,
+	})
 }
 
 func (f *fuseFS) Write(_ string, buff []byte, ofst int64, fh uint64) int {
-	f.mu.Lock()
-	h, ok := f.handles[fh]
-	f.mu.Unlock()
-	if !ok || h.writeFile == nil {
+	h, ok := f.getHandle(fh)
+	if !ok || !h.isWrite {
 		return -fuse.EBADF
 	}
-	n, err := h.writeFile.WriteAt(buff, ofst)
+	if err := f.ensureMaterialized(h); err != nil {
+		return -fuse.EIO
+	}
+	h.mu.Lock()
+	n, err := h.file.WriteAt(buff, ofst)
 	if err != nil {
+		h.mu.Unlock()
 		return -fuse.EIO
 	}
 	if end := ofst + int64(n); end > h.size {
 		h.size = end
 	}
+	h.modTime = time.Now()
+	h.dirty = true
+	size := h.size
+	stagedID := h.stagedID
+	h.mu.Unlock()
+
+	if st := f.staging(); st != nil && stagedID != "" {
+		st.RecordWrite(stagedID, size)
+	}
 	return n
+}
+
+func (f *fuseFS) Truncate(p string, size int64, fh uint64) int {
+	if f.vfs.ReadOnly() {
+		return -fuse.EROFS
+	}
+	if h, ok := f.getHandle(fh); ok && h.isWrite {
+		if size == 0 {
+			h.mu.Lock()
+			if h.file == nil {
+				fp, err := os.OpenFile(h.localPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+				if err != nil {
+					h.mu.Unlock()
+					return -fuse.EIO
+				}
+				h.file = fp
+			} else if err := h.file.Truncate(0); err != nil {
+				h.mu.Unlock()
+				return -fuse.EIO
+			}
+			h.size = 0
+			h.materialized = true
+			h.dirty = true
+			h.modTime = time.Now()
+			stagedID := h.stagedID
+			h.mu.Unlock()
+			if st := f.staging(); st != nil && stagedID != "" {
+				_, _ = st.RecordTruncate(stagedID, 0)
+			}
+			return 0
+		}
+		if err := f.ensureMaterialized(h); err != nil {
+			return -fuse.EIO
+		}
+		h.mu.Lock()
+		if err := h.file.Truncate(size); err != nil {
+			h.mu.Unlock()
+			return -fuse.EIO
+		}
+		h.size = size
+		h.dirty = true
+		h.modTime = time.Now()
+		stagedID := h.stagedID
+		h.mu.Unlock()
+		if st := f.staging(); st != nil && stagedID != "" {
+			_, _ = st.RecordTruncate(stagedID, size)
+		}
+		return 0
+	}
+
+	st := f.staging()
+	if st == nil {
+		return -fuse.EIO
+	}
+	clean := vfs.CleanPath(p)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	node, err := f.vfs.Resolve(ctx, clean)
+	if err != nil {
+		if errors.Is(err, vfs.ErrNotFound) {
+			return -fuse.ENOENT
+		}
+		return -fuse.EIO
+	}
+	if node.Entry.IsDir {
+		return -fuse.EISDIR
+	}
+	if size == 0 {
+		remoteID := node.Entry.ID
+		if strings.HasPrefix(remoteID, "staged:") {
+			remoteID = ""
+		}
+		se, err := st.CreateOrReplace(node.ParentCID, node.Entry.Name, remoteID, true)
+		if err != nil {
+			return -fuse.EIO
+		}
+		closed, needUpload := st.CloseWriter(se.ID)
+		if needUpload && f.uploads != nil {
+			f.uploads.EnqueueStaged(closed, true)
+		}
+		return 0
+	}
+	if se, ok := st.Lookup(node.ParentCID, node.Entry.Name); ok && !se.Deleted && se.Materialized {
+		updated, err := st.RecordTruncate(se.ID, size)
+		if err != nil {
+			return -fuse.EIO
+		}
+		if f.uploads != nil && updated.OpenWriters == 0 {
+			f.uploads.EnqueueStaged(updated, true)
+		}
+		return 0
+	}
+	// 非零路径截断远端未缓存文件：先拉取到本地再截断
+	se, err := st.BeginLazyCopy(node.ParentCID, node.Entry.Name, node.Entry)
+	if err != nil {
+		return -fuse.EIO
+	}
+	tmpH := &openHandle{
+		isWrite:      true,
+		stagedID:     se.ID,
+		localPath:    se.LocalPath,
+		entry:        node.Entry,
+		parentCID:    node.ParentCID,
+		fileName:     node.Entry.Name,
+		size:         node.Entry.Size,
+		materialized: se.Materialized,
+	}
+	err = f.ensureMaterialized(tmpH)
+	if tmpH.file != nil {
+		_ = tmpH.file.Close()
+		tmpH.file = nil
+	}
+	if err != nil {
+		st.CloseWriter(se.ID)
+		return -fuse.EIO
+	}
+	if _, err := st.RecordTruncate(se.ID, size); err != nil {
+		st.CloseWriter(se.ID)
+		return -fuse.EIO
+	}
+	closed, needUpload := st.CloseWriter(se.ID)
+	if needUpload && f.uploads != nil {
+		f.uploads.EnqueueStaged(closed, true)
+	}
+	return 0
+}
+
+func (f *fuseFS) Flush(_ string, fh uint64) int {
+	h, ok := f.getHandle(fh)
+	if !ok {
+		return 0
+	}
+	h.mu.Lock()
+	fp := h.file
+	h.mu.Unlock()
+	if fp != nil {
+		_ = fp.Sync()
+	}
+	return 0
+}
+
+func (f *fuseFS) Fsync(_ string, _ bool, fh uint64) int {
+	return f.Flush("", fh)
+}
+
+func (f *fuseFS) Utimens(p string, tmsp []fuse.Timespec) int {
+	if f.vfs.ReadOnly() {
+		return -fuse.EROFS
+	}
+	if len(tmsp) >= 2 && tmsp[1].Sec >= 0 {
+		mod := tmsp[1].Time()
+		if st := f.staging(); st != nil {
+			clean := vfs.CleanPath(p)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if parent, err := f.vfs.Resolve(ctx, path.Dir(clean)); err == nil && parent.Entry.IsDir {
+				st.SetModTime(parent.Entry.ID, path.Base(clean), mod)
+			}
+		}
+	}
+	return 0
+}
+
+func (f *fuseFS) Chmod(_ string, _ uint32) int {
+	if f.vfs.ReadOnly() {
+		return -fuse.EROFS
+	}
+	return 0
+}
+
+func (f *fuseFS) Chown(_ string, _ uint32, _ uint32) int {
+	if f.vfs.ReadOnly() {
+		return -fuse.EROFS
+	}
+	return 0
 }
 
 func (f *fuseFS) Release(_ string, fh uint64) int {
@@ -352,34 +790,79 @@ func (f *fuseFS) Release(_ string, fh uint64) int {
 	h, ok := f.handles[fh]
 	delete(f.handles, fh)
 	f.mu.Unlock()
-	if ok && h.writeFile != nil {
-		_ = h.writeFile.Close()
-		if f.uploads != nil && h.size > 0 {
-			f.uploads.Enqueue(h.parentCID, h.fileName, h.tempPath, h.size)
+	if !ok {
+		return 0
+	}
+	h.mu.Lock()
+	fp := h.file
+	h.file = nil
+	isWrite := h.isWrite
+	stagedID := h.stagedID
+	h.mu.Unlock()
+	if fp != nil {
+		_ = fp.Close()
+	}
+	if st := f.staging(); st != nil && stagedID != "" {
+		if isWrite {
+			closed, needUpload := st.CloseWriter(stagedID)
+			if needUpload && f.uploads != nil {
+				f.uploads.EnqueueStaged(closed, true)
+			}
 		} else {
-			_ = os.Remove(h.tempPath)
+			st.CloseReader(stagedID)
 		}
 	}
 	return 0
 }
 
 func (f *fuseFS) Read(_ string, buff []byte, ofst int64, fh uint64) int {
-	f.mu.Lock()
-	h, ok := f.handles[fh]
-	f.mu.Unlock()
+	h, ok := f.getHandle(fh)
 	if !ok {
 		return -fuse.EBADF
 	}
-	if h.writeFile != nil {
-		n, _ := h.writeFile.ReadAt(buff, ofst)
-		return n
+	h.mu.Lock()
+	mat := h.materialized
+	fp := h.file
+	localPath := h.localPath
+	stagedID := h.stagedID
+	size := h.size
+	entry := h.entry
+	h.mu.Unlock()
+
+	if mat {
+		if ofst >= size {
+			return 0
+		}
+		if fp != nil {
+			n, err := fp.ReadAt(buff, ofst)
+			if err != nil && !errors.Is(err, io.EOF) && n == 0 {
+				return -fuse.EIO
+			}
+			return n
+		}
+		if st := f.staging(); st != nil && stagedID != "" {
+			n, err := st.ReadAt(stagedID, buff, ofst)
+			if err == nil {
+				return n
+			}
+		}
+		if localPath != "" {
+			if rf, err := os.Open(localPath); err == nil {
+				n, rErr := rf.ReadAt(buff, ofst)
+				_ = rf.Close()
+				if rErr == nil || errors.Is(rErr, io.EOF) {
+					return n
+				}
+			}
+		}
 	}
-	if ofst >= h.entry.Size {
+
+	if ofst >= entry.Size {
 		return 0
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	n, err := f.vfs.ReadAt(ctx, h.entry, buff, ofst)
+	n, err := f.vfs.ReadAt(ctx, entry, buff, ofst)
 	if err != nil && n == 0 {
 		return -fuse.EIO
 	}
@@ -402,9 +885,63 @@ func (f *fuseFS) Rename(oldpath, newpath string) int {
 	if f.vfs.ReadOnly() {
 		return -fuse.EROFS
 	}
+	oldClean := vfs.CleanPath(oldpath)
+	newClean := vfs.CleanPath(newpath)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := f.vfs.RenameOrMove(ctx, oldpath, newpath); err != nil {
+
+	if st := f.staging(); st != nil {
+		oldParent, oldErr := f.vfs.Resolve(ctx, path.Dir(oldClean))
+		newParent, newErr := f.vfs.Resolve(ctx, path.Dir(newClean))
+		if oldErr == nil && newErr == nil && oldParent.Entry.IsDir && newParent.Entry.IsDir {
+			oldName := path.Base(oldClean)
+			newName := path.Base(newClean)
+			if se, ok := st.Lookup(oldParent.Entry.ID, oldName); ok && !se.Deleted && se.Materialized {
+				// 已同步到远端的 clean 文件重命名：直接走远端 RenameOrMove 避免留下旧名重复文件。
+				if se.State == vfs.StagedClean && se.RemoteID != "" && !strings.HasPrefix(se.RemoteID, "staged:") {
+					if err := f.vfs.RenameOrMove(ctx, oldClean, newClean); err != nil {
+						return -fuse.EIO
+					}
+					renamed, _, _ := st.Rename(oldParent.Entry.ID, oldName, newParent.Entry.ID, newName, se.RemoteID)
+					st.MarkClean(renamed.ID, renamed.Generation, se.RemoteID, se.RemotePick)
+					return 0
+				}
+				// 原子保存 .tmp -> 正式名：零拷贝改键名并保留目标远端 ID，合并防抖上传不污染 115 远端。
+				var dstRemoteID string
+				if entries, err := f.vfs.API().ListDir(ctx, newParent.Entry.ID); err == nil {
+					for _, e := range entries {
+						if !e.IsDir && e.Name == newName {
+							dstRemoteID = e.ID
+							break
+						}
+					}
+				}
+				oldTaskID := se.UploadTaskID
+				renamed, replacedTaskID, renOK := st.Rename(oldParent.Entry.ID, oldName, newParent.Entry.ID, newName, dstRemoteID)
+				if renOK {
+					if f.uploads != nil {
+						f.uploads.CancelByStagedID(renamed.ID)
+						if oldTaskID != "" {
+							_ = f.uploads.Cancel(oldTaskID)
+						}
+						if replacedTaskID != "" {
+							_ = f.uploads.Cancel(replacedTaskID)
+						}
+						if renamed.OpenWriters == 0 && renamed.State == vfs.StagedDirty {
+							f.uploads.EnqueueStaged(renamed, true)
+						}
+					}
+					return 0
+				}
+			}
+			// 源为纯远端文件，若目标恰好有本地暂存条目，先取消并移除避免被旧上传反覆盖。
+			if dstSE, dstOK := st.Remove(newParent.Entry.ID, newName); dstOK && f.uploads != nil {
+				f.uploads.CancelByStagedID(dstSE.ID)
+			}
+		}
+	}
+
+	if err := f.vfs.RenameOrMove(ctx, oldClean, newClean); err != nil {
 		return -fuse.EIO
 	}
 	return 0
@@ -414,16 +951,61 @@ func (f *fuseFS) Unlink(p string) int {
 	if f.vfs.ReadOnly() {
 		return -fuse.EROFS
 	}
+	clean := vfs.CleanPath(p)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := f.vfs.Delete(ctx, p); err != nil {
+
+	var isStagedOnly bool
+	if st := f.staging(); st != nil {
+		if parent, err := f.vfs.Resolve(ctx, path.Dir(clean)); err == nil && parent.Entry.IsDir {
+			name := path.Base(clean)
+			if se, ok := st.Remove(parent.Entry.ID, name); ok {
+				if f.uploads != nil {
+					f.uploads.CancelByStagedID(se.ID)
+				}
+				if se.RemoteID == "" || strings.HasPrefix(se.RemoteID, "staged:") {
+					// 若无法确认远端不存在同名文件，仍向远端检查一次避免误删复活。
+					remoteExists := false
+					if entries, lErr := f.vfs.API().ListDir(ctx, parent.Entry.ID); lErr == nil {
+						for _, e := range entries {
+							if !e.IsDir && e.Name == name {
+								remoteExists = true
+								break
+							}
+						}
+					}
+					if !remoteExists {
+						isStagedOnly = true
+					}
+				}
+			}
+		}
+	}
+	if isStagedOnly {
+		return 0
+	}
+	if err := f.vfs.Delete(ctx, clean); err != nil {
+		if errors.Is(err, vfs.ErrNotFound) {
+			return -fuse.ENOENT
+		}
 		return -fuse.EIO
 	}
 	return 0
 }
 
 func (f *fuseFS) Rmdir(p string) int {
-	return f.Unlink(p)
+	if f.vfs.ReadOnly() {
+		return -fuse.EROFS
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := f.vfs.Delete(ctx, p); err != nil {
+		if errors.Is(err, vfs.ErrNotFound) {
+			return -fuse.ENOENT
+		}
+		return -fuse.EIO
+	}
+	return 0
 }
 
 func (f *fuseFS) Readdir(p string, fill func(name string, stat *fuse.Stat_t, ofst int64) bool, _ int64, _ uint64) int {

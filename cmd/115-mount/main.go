@@ -28,7 +28,7 @@ import (
 )
 
 // version 可通过 -ldflags "-X main.version=x.y.z" 在发版时注入。
-var version = "0.2.0"
+var version = "0.3.0"
 
 func main() {
 	ringLog := diag.NewRingLog(500)
@@ -87,7 +87,21 @@ func main() {
 	chunkCache.SetThrottleCheck(rawClient.IsThrottled)
 
 	fs := vfs.New(cachedClient, cfg.RootCID, chunkCache, cfg.ReadOnly)
-	uploads := upload.NewQueue(cachedClient)
+	staging := vfs.NewStagingStore(cfg.StagingDir, int64(cfg.StagingMaxGB)<<30)
+	fs.SetStaging(staging)
+
+	uploader := pan115.NewDriverUploader(cachedClient, pan115.DriverUploaderConfig{
+		PartSizeMB:     cfg.UploadPartMB,
+		UseInternalOSS: cfg.UseInternalOSS,
+	})
+	uploads := upload.NewQueueWithBackend(cachedClient, uploader, staging, upload.Config{
+		Concurrency: cfg.UploadConcurrency,
+		Debounce:    time.Duration(cfg.UploadDebounceMS) * time.Millisecond,
+		OnUploaded:  fs.PinHeadTailAsync,
+	})
+	if recovered := uploads.RecoverDirty(); recovered > 0 {
+		log.Printf("[upload] 启动恢复 %d 个未完成暂存文件进入后台上传队列", recovered)
+	}
 	dav := webdav.New(fs, uploads, cfg.WebDAVPath, cfg.WebDAVUser, cfg.WebDAVPass, cfg.WebDAVReadOnly)
 	mounter := mount.NewManager(fs, uploads)
 	notifier := syncer.NewNotifier(cachedClient)
@@ -102,6 +116,7 @@ func main() {
 	cleanup := func() {
 		cancel()
 		_ = mounter.UnmountAll()
+		uploads.Close()
 		if srv != nil {
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer shutCancel()
@@ -122,6 +137,7 @@ func main() {
 		DAV:      dav,
 		Mounter:  mounter,
 		Uploads:  uploads,
+		Uploader: uploader,
 		Notifier: notifier,
 		Strm:     strmGen,
 		Updater:  upd,
@@ -189,12 +205,16 @@ func main() {
 	}
 
 	app := &tray.App{
-		Version:   version,
-		AdminURL:  adminURL,
-		Store:     store,
-		Mounter:   mounter,
-		Updater:   upd,
-		AutoOpen:  !*noOpen && cfg.Cookie == "",
+		Version:  version,
+		AdminURL: adminURL,
+		Store:    store,
+		Mounter:  mounter,
+		Updater:  upd,
+		AutoOpen: !*noOpen && cfg.Cookie == "",
+		OnQuickMount: func() (string, error) {
+			res, _, err := adm.QuickMount(false, true)
+			return res.State, err
+		},
 		OnCleanup: cleanup,
 	}
 	app.Run()
