@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +19,55 @@ const (
 	qrAPIOrigin       = "https://qrcodeapi.115.com"
 	passportAPIOrigin = "https://passportapi.115.com"
 )
+
+// QRAppOption 描述一个 115 扫码登录终端通道。
+// 115 按终端通道维度维护登录态，不同设备选择不同通道可同时在线不互顶。
+type QRAppOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+var qrAppOptions = []QRAppOption{
+	{ID: "alipaymini", Label: "支付宝小程序（Windows 推荐）"},
+	{ID: "wechatmini", Label: "微信小程序（macOS 推荐）"},
+	{ID: "tv", Label: "电视端（Linux / NAS 推荐）"},
+	{ID: "qandroid", Label: "115 管理（Android）"},
+	{ID: "web", Label: "网页端"},
+	{ID: "mac", Label: "macOS 客户端"},
+	{ID: "windows", Label: "Windows 客户端"},
+	{ID: "linux", Label: "Linux 客户端"},
+	{ID: "harmony", Label: "鸿蒙端"},
+}
+
+// QRAppOptions 返回受支持的 115 扫码终端通道列表副本。
+func QRAppOptions() []QRAppOption {
+	out := make([]QRAppOption, len(qrAppOptions))
+	copy(out, qrAppOptions)
+	return out
+}
+
+// IsValidQRApp 判断通道标识是否在受支持列表中。
+func IsValidQRApp(app string) bool {
+	app = strings.TrimSpace(app)
+	for _, opt := range qrAppOptions {
+		if opt.ID == app {
+			return true
+		}
+	}
+	return false
+}
+
+// DefaultQRAppForOS 按操作系统返回默认隔离扫码通道，避免常见桌面/NAS 设备互顶。
+func DefaultQRAppForOS(goos string) string {
+	switch goos {
+	case "windows":
+		return "alipaymini"
+	case "darwin":
+		return "wechatmini"
+	default:
+		return "tv"
+	}
+}
 
 // QRTicket 保存一次扫码登录所需的票据信息。
 type QRTicket struct {
@@ -41,20 +92,44 @@ const (
 
 // QRClient 实现 115 扫码登录三步流程：取码 -> 轮询 -> 换 Cookie。
 type QRClient struct {
-	httpClient *http.Client
+	httpClient        *http.Client
+	qrAPIOrigin       string
+	passportAPIOrigin string
 }
 
 // NewQRClient 创建扫码登录客户端。
 func NewQRClient() *QRClient {
-	return &QRClient{httpClient: &http.Client{Timeout: 15 * time.Second}}
+	return &QRClient{
+		httpClient:        &http.Client{Timeout: 15 * time.Second},
+		qrAPIOrigin:       qrAPIOrigin,
+		passportAPIOrigin: passportAPIOrigin,
+	}
+}
+
+func (q *QRClient) qrOrigin() string {
+	if q.qrAPIOrigin != "" {
+		return q.qrAPIOrigin
+	}
+	return qrAPIOrigin
+}
+
+func (q *QRClient) passportOrigin() string {
+	if q.passportAPIOrigin != "" {
+		return q.passportAPIOrigin
+	}
+	return passportAPIOrigin
 }
 
 // Start 请求新的登录二维码。
 func (q *QRClient) Start(ctx context.Context, app string) (QRTicket, error) {
+	app = strings.TrimSpace(app)
 	if app == "" {
-		app = "qandroid"
+		app = DefaultQRAppForOS(runtime.GOOS)
 	}
-	raw, err := q.doJSON(ctx, http.MethodGet, qrAPIOrigin+"/api/1.0/web/1.0/token/", "")
+	if !IsValidQRApp(app) {
+		return QRTicket{}, fmt.Errorf("不支持的登录终端通道: %s", app)
+	}
+	raw, err := q.doJSON(ctx, http.MethodGet, q.qrOrigin()+"/api/1.0/web/1.0/token/", "")
 	if err != nil {
 		return QRTicket{}, err
 	}
@@ -67,7 +142,7 @@ func (q *QRClient) Start(ctx context.Context, app string) (QRTicket, error) {
 		UID:      uid,
 		Time:     toInt64(data["time"]),
 		Sign:     asString(data["sign"]),
-		ImageURL: qrAPIOrigin + "/api/1.0/mac/1.0/qrcode?uid=" + url.QueryEscape(uid),
+		ImageURL: q.qrOrigin() + "/api/1.0/mac/1.0/qrcode?uid=" + url.QueryEscape(uid),
 		App:      app,
 	}, nil
 }
@@ -79,7 +154,7 @@ func (q *QRClient) Poll(ctx context.Context, ticket QRTicket) (QRStatus, error) 
 		"time": {strconv.FormatInt(ticket.Time, 10)},
 		"sign": {ticket.Sign},
 	}
-	raw, err := q.doJSON(ctx, http.MethodGet, qrAPIOrigin+"/get/status/?"+params.Encode(), "")
+	raw, err := q.doJSON(ctx, http.MethodGet, q.qrOrigin()+"/get/status/?"+params.Encode(), "")
 	if err != nil {
 		return QRError, err
 	}
@@ -102,15 +177,18 @@ func (q *QRClient) Poll(ctx context.Context, ticket QRTicket) (QRStatus, error) 
 
 // Finish 在二维码确认后换取登录 Cookie。
 func (q *QRClient) Finish(ctx context.Context, ticket QRTicket) (Session, error) {
-	app := ticket.App
+	app := strings.TrimSpace(ticket.App)
 	if app == "" {
-		app = "qandroid"
+		app = DefaultQRAppForOS(runtime.GOOS)
+	}
+	if !IsValidQRApp(app) {
+		return Session{}, fmt.Errorf("不支持的登录终端通道: %s", app)
 	}
 	form := url.Values{
 		"app":     {app},
 		"account": {ticket.UID},
 	}.Encode()
-	endpoint := fmt.Sprintf("%s/app/1.0/%s/1.0/login/qrcode/", passportAPIOrigin, url.PathEscape(app))
+	endpoint := fmt.Sprintf("%s/app/1.0/%s/1.0/login/qrcode/", q.passportOrigin(), url.PathEscape(app))
 	raw, err := q.doJSON(ctx, http.MethodPost, endpoint, form)
 	if err != nil {
 		return Session{}, err
@@ -121,6 +199,7 @@ func (q *QRClient) Finish(ctx context.Context, ticket QRTicket) (Session, error)
 	for k, v := range cookieMap {
 		pairs = append(pairs, fmt.Sprintf("%s=%s", k, asString(v)))
 	}
+	sort.Strings(pairs)
 	cookie := strings.Join(pairs, "; ")
 	if !isTruthyState(raw["state"]) || cookie == "" {
 		msg := firstNonEmpty(asString(raw["error"]), asString(raw["message"]), "扫码登录失败")

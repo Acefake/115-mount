@@ -880,6 +880,23 @@
       grid-template-columns: 1fr;
       gap: 16px;
     }
+    .login-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    #qrAppSelect {
+      width: auto;
+      min-width: 196px;
+      max-width: 240px;
+    }
+    #accountActions {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
     .qr-box {
       display: none;
       align-items: center;
@@ -1130,7 +1147,7 @@
         <div id="authExpiredBanner" class="notice warn" role="alert">
           <div class="notice-body">
             <div class="notice-title">115 登录会话已过期</div>
-            <div class="notice-desc">当前设备的登录凭证已失效（可能因同账号在其他设备扫码顶号），本地盘无法读写，请重新扫码登录。</div>
+            <div class="notice-desc">当前设备的登录凭证已失效（可能因同账号在其他设备使用相同通道扫码顶号），本地盘无法读写，可切换终端通道重登或导入其他设备凭证。</div>
           </div>
           <button class="btn btn-primary" id="reloginBtn">重新登录</button>
         </div>
@@ -1161,14 +1178,18 @@
           <div class="section">
             <div class="section-head">
               <h2 class="section-title">账号与空间</h2>
-              <div id="accountActions"></div>
+              <div id="accountActions">
+                <button class="btn btn-ghost" id="copyCookieBtn" title="复制当前 Cookie 到其他设备的「导入 Cookie」共享会话，不顶号">复制凭证</button>
+                <button class="btn btn-ghost" id="logoutBtn">退出登录</button>
+              </div>
             </div>
             <div class="frame">
               <div class="frame-pad" id="accountSignedIn" style="display:none;">
                 <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
-                  <div style="display:flex; align-items:center; gap:8px;">
+                  <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                     <span id="acctStatusDot" class="dot ok"></span>
                     <strong id="acctDisplayName"></strong>
+                    <span id="acctChannelText" class="muted-text"></span>
                   </div>
                   <span id="acctSpaceText" class="muted-text" style="font-variant-numeric:tabular-nums;"></span>
                 </div>
@@ -1185,9 +1206,12 @@
                 <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
                   <div>
                     <div style="font-weight:560;">登录 115 账号</div>
-                    <div class="muted-text">使用 115 App 扫码，或直接粘贴浏览器 Cookie</div>
+                    <div class="muted-text">不同设备选不同通道可同时在线不顶号，或粘贴其他设备凭证共享会话</div>
                   </div>
-                  <button class="btn btn-primary" id="qrBtn">生成二维码</button>
+                  <div class="login-head-actions">
+                    <select id="qrAppSelect" aria-label="登录终端通道"></select>
+                    <button class="btn btn-primary" id="qrBtn">生成二维码</button>
+                  </div>
                 </div>
                 <div id="qrWrap" class="qr-box">
                   <img id="qrImg" class="qr" alt="115 登录二维码" />
@@ -1731,6 +1755,23 @@
     </div>
   </dialog>
 
+  <!-- 弹窗：剪贴板受限时手动复制登录凭证 -->
+  <dialog id="cookieFallbackDialog">
+    <div class="dlg-head">
+      <h3 class="dlg-title">复制登录凭证</h3>
+      <button class="icon-btn" id="cookieFallbackClose" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="dlg-body">
+      <div class="muted-text">当前浏览器环境限制自动写入剪贴板，请全选下方凭证手动复制，粘贴到其他设备的「导入 Cookie」。</div>
+      <textarea id="cookieFallbackInput" rows="3" readonly></textarea>
+    </div>
+    <div class="dlg-foot">
+      <button class="btn btn-primary" id="cookieFallbackOk">关闭</button>
+    </div>
+  </dialog>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script>
@@ -1745,6 +1786,50 @@
     let platformName = 'windows';
     let mountsCache = [];
     let confirmAction = null;
+    let qrAppOptions = [];
+    let qrAppUserSelected = false;
+    let qrFlowSeq = 0;
+
+    const FALLBACK_QR_APPS = [
+      { id: 'alipaymini', label: '支付宝小程序（Windows 推荐）' },
+      { id: 'wechatmini', label: '微信小程序（macOS 推荐）' },
+      { id: 'tv', label: '电视端（Linux / NAS 推荐）' },
+      { id: 'qandroid', label: '115 管理（Android）' },
+      { id: 'web', label: '网页端' },
+      { id: 'mac', label: 'macOS 客户端' },
+      { id: 'windows', label: 'Windows 客户端' },
+      { id: 'linux', label: 'Linux 客户端' },
+      { id: 'harmony', label: '鸿蒙端' }
+    ];
+
+    function qrAppLabel(id) {
+      const list = qrAppOptions.length ? qrAppOptions : FALLBACK_QR_APPS;
+      const found = list.find(x => x.id === id);
+      if (!found) return id || '';
+      return found.label.replace(/（[^）]*推荐）/, '');
+    }
+
+    function syncQRAppSelect(s) {
+      const sel = $('qrAppSelect');
+      if (!sel) return;
+      const opts = (s && Array.isArray(s.qr_apps) && s.qr_apps.length) ? s.qr_apps : FALLBACK_QR_APPS;
+      const key = opts.map(o => o.id + ':' + o.label).join('|');
+      if (sel.dataset.optsKey !== key) {
+        const prev = sel.value;
+        sel.innerHTML = opts.map(o => `<option value="${esc(o.id)}">${esc(o.label)}</option>`).join('');
+        sel.dataset.optsKey = key;
+        if (prev && opts.some(o => o.id === prev)) sel.value = prev;
+      }
+      qrAppOptions = opts;
+      const cfgApp = s && s.config && s.config.qr_app;
+      const defApp = s && s.default_qr_app;
+      const target = (cfgApp && opts.some(o => o.id === cfgApp))
+        ? cfgApp
+        : ((defApp && opts.some(o => o.id === defApp)) ? defApp : opts[0].id);
+      if (!qrAppUserSelected && document.activeElement !== sel) {
+        sel.value = target;
+      }
+    }
 
     const ICONS = {
       edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>',
@@ -1825,10 +1910,14 @@
         '去重新登录',
         async () => {
           try {
+            qrFlowSeq++;
+            clearInterval(pollTimer);
+            $('qrWrap').classList.remove('show');
+            qrAppUserSelected = false;
             await api('/api/logout', { method: 'POST' });
             switchTab('overview');
             await refresh();
-            $('qrBtn').click();
+            startQRLogin();
           } catch (e) {
             showToast(e.message);
           }
@@ -2277,7 +2366,7 @@
         const s = await api('/api/status');
         lastStatus = s;
         platformName = (s.mount && s.mount.platform) || 'windows';
-        $('verTag').textContent = 'v' + (s.version || '0.4.0');
+        $('verTag').textContent = s.version ? ('v' + s.version) : '';
         $('autostartChk').checked = !!s.autostart;
         renderUpdate(s.update, s.version);
 
@@ -2298,9 +2387,12 @@
         renderQuickMountButtons(s);
 
         // 账号与空间
+        syncQRAppSelect(s);
         const dot = $('sidebarDot');
         if (s.logged_in) {
           const name = s.user_name || s.user_id || '115 用户';
+          const sessApp = s.session_app || (s.user_id && s.config ? s.config.qr_app : '');
+          const chLabel = sessApp ? qrAppLabel(sessApp) : '';
           dot.className = s.auth_expired ? 'dot err' : 'dot ok';
           $('sidebarAcctName').textContent = name;
           $('sidebarAcctSub').textContent = s.auth_expired ? '会话已过期 · 请重登' : (s.space ? `剩余 ${fmt(s.space.remain)}` : '已连接');
@@ -2309,12 +2401,8 @@
           $('loginBox').style.display = 'none';
           $('acctStatusDot').className = s.auth_expired ? 'dot err' : 'dot ok';
           $('acctDisplayName').textContent = name;
-          $('accountActions').innerHTML = '<button class="btn btn-ghost" id="logoutBtn">退出登录</button>';
-          $('logoutBtn').onclick = () => askConfirm('退出 115 账号', '退出会同时卸载所有挂载点并清空本地会话缓存，确定继续？', '退出登录', async () => {
-            await api('/api/logout', { method: 'POST' });
-            showToast('已退出登录');
-            refresh();
-          });
+          $('acctChannelText').textContent = chLabel ? `· ${chLabel}` : (!s.user_id ? '· 共享凭证' : '');
+          $('accountActions').style.display = 'flex';
 
           if (s.space && s.space.total > 0) {
             const used = Math.max(0, s.space.total - s.space.remain);
@@ -2334,7 +2422,7 @@
           $('sidebarAcctSub').textContent = '点击前往登录';
           $('accountSignedIn').style.display = 'none';
           $('loginBox').style.display = 'grid';
-          $('accountActions').innerHTML = '';
+          $('accountActions').style.display = 'none';
         }
 
         renderPerf(s);
@@ -2387,15 +2475,41 @@
       }
     }
 
-    // 复制工具
+    // 复制工具（支持非 HTTPS / NAS 局域网 IP 降级 execCommand）
     async function copyText(text, label) {
-      try {
-        await navigator.clipboard.writeText(text);
-        showToast(`已复制${label}`);
-      } catch {
-        showToast('复制失败，请手动选中复制');
+      if (navigator.clipboard && window.isSecureContext) {
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast(`已复制${label}`);
+          return true;
+        } catch {}
       }
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        ta.style.top = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) {
+          showToast(`已复制${label}`);
+          return true;
+        }
+      } catch {}
+      showToast('复制失败，请手动选中复制');
+      return false;
     }
+    function closeCookieFallback() {
+      $('cookieFallbackInput').value = '';
+      $('cookieFallbackDialog').close();
+    }
+    $('cookieFallbackClose').onclick = $('cookieFallbackOk').onclick = closeCookieFallback;
+    $('cookieFallbackDialog').addEventListener('cancel', () => { $('cookieFallbackInput').value = ''; });
     $('copyDavUrlBtn').onclick = () => copyText($('davUrl').textContent, ' WebDAV 地址');
     $('copyDavPassBtn').onclick = () => copyText($('davPass').textContent, ' WebDAV 密码');
 
@@ -2789,22 +2903,61 @@
       refresh();
     };
 
-    // 扫码 & Cookie 登录
-    $('qrBtn').onclick = async () => {
+    // 扫码 & Cookie 登录 / 凭证导出 / 退出登录
+    $('copyCookieBtn').onclick = async () => {
+      try {
+        const res = await api('/api/login/cookie/export', { method: 'POST' });
+        const copied = await copyText(res.cookie, '登录凭证（可粘贴到其他设备共享会话）');
+        if (!copied) {
+          $('cookieFallbackInput').value = res.cookie || '';
+          $('cookieFallbackDialog').showModal();
+          $('cookieFallbackInput').select();
+        }
+      } catch (e) {
+        showToast(e.message);
+      }
+    };
+
+    $('logoutBtn').onclick = () => askConfirm('退出 115 账号', '退出会同时卸载所有挂载点并清空本地会话缓存，确定继续？', '退出登录', async () => {
+      qrFlowSeq++;
+      clearInterval(pollTimer);
+      $('qrWrap').classList.remove('show');
+      qrAppUserSelected = false;
+      await api('/api/logout', { method: 'POST' });
+      showToast('已退出登录');
+      refresh();
+    });
+
+    async function startQRLogin() {
+      const seq = ++qrFlowSeq;
       $('authErr').textContent = '';
       clearInterval(pollTimer);
+      const selectedApp = $('qrAppSelect').value;
       try {
-        const t = await api('/api/login/qr/start', { method: 'POST' });
+        const t = await api('/api/login/qr/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ app: selectedApp })
+        });
+        if (seq !== qrFlowSeq) return;
+        const ch = qrAppLabel(t.app || selectedApp);
         $('qrImg').src = t.image_url;
         $('qrWrap').classList.add('show');
-        $('qrStatus').textContent = '请使用 115 App 扫码确认…';
+        $('qrStatus').textContent = ch ? `请使用 115 App 扫码确认（通道：${ch}）…` : '请使用 115 App 扫码确认…';
+        clearInterval(pollTimer);
         pollTimer = setInterval(async () => {
+          if (seq !== qrFlowSeq) {
+            clearInterval(pollTimer);
+            return;
+          }
           try {
-            const p = await api('/api/login/qr/poll');
+            const p = await api('/api/login/qr/poll?uid=' + encodeURIComponent(t.uid));
+            if (seq !== qrFlowSeq) return;
             if (p.status === 'scanned') $('qrStatus').textContent = '已扫码，请在手机上确认…';
             if (p.status === 'confirmed') {
               clearInterval(pollTimer);
               $('qrWrap').classList.remove('show');
+              qrAppUserSelected = false;
               showToast('登录成功');
               refresh();
             }
@@ -2815,7 +2968,16 @@
           } catch {}
         }, 2000);
       } catch (e) {
+        if (seq !== qrFlowSeq) return;
         $('authErr').textContent = e.message;
+      }
+    }
+
+    $('qrBtn').onclick = startQRLogin;
+    $('qrAppSelect').onchange = () => {
+      qrAppUserSelected = true;
+      if ($('qrWrap').classList.contains('show')) {
+        startQRLogin();
       }
     };
 

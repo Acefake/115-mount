@@ -8,6 +8,8 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -49,10 +51,11 @@ type Server struct {
 	qr        *pan115.QRClient
 	installer *mount.DriverInstaller
 
-	// 可替换钩子，便于单元测试注入驱动状态与打开目录行为。
+	// 可替换钩子，便于单元测试注入驱动状态、扫码启动与打开目录行为。
 	detectDriverFn   func() mount.DriverInfo
 	canAutoInstallFn func() bool
 	openPathFn       func(string) error
+	qrStartFn        func(context.Context, string) (pan115.QRTicket, error)
 
 	mu     sync.Mutex
 	modeMu sync.Mutex
@@ -68,13 +71,15 @@ type Server struct {
 
 // New 创建管理面板服务。
 func New(d Deps) *Server {
+	qr := pan115.NewQRClient()
 	return &Server{
 		d:                d,
-		qr:               pan115.NewQRClient(),
+		qr:               qr,
 		installer:        mount.NewDriverInstaller(),
 		detectDriverFn:   mount.DetectDriver,
 		canAutoInstallFn: mount.CanAutoInstall,
 		openPathFn:       mount.OpenLocalPath,
+		qrStartFn:        qr.Start,
 	}
 }
 
@@ -89,6 +94,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/login/qr/start", s.handleQRStart)
 	mux.HandleFunc("GET /api/login/qr/poll", s.handleQRPoll)
 	mux.HandleFunc("POST /api/login/cookie", s.handleCookieImport)
+	mux.HandleFunc("POST /api/login/cookie/export", s.handleCookieExport)
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
 
 	// 单挂载兼容 + 多挂载点管理 + 一键挂载
@@ -159,6 +165,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"auth_expired":     cfg.Cookie != "" && s.d.Pan.Raw().AuthExpired(),
 		"user_id":          cfg.UserID,
 		"user_name":        cfg.UserName,
+		"session_app":      cfg.SessionApp,
 		"space":            space,
 		"throttle":         s.d.Pan.Raw().ThrottleStatus(),
 		"listen_addr":      cfg.ListenAddr,
@@ -182,6 +189,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"upload_speed_bps": s.d.Uploads.TotalSpeedBPS(),
 		"staging":          stagingStats,
 		"update":           updStatus,
+		"qr_apps":          pan115.QRAppOptions(),
+		"default_qr_app":   pan115.DefaultQRAppForOS(runtime.GOOS),
 		"config": map[string]any{
 			"dir_cache_ttl_sec":  cfg.DirCacheTTL,
 			"url_cache_ttl_sec":  cfg.URLCacheTTL,
@@ -1053,11 +1062,39 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQRStart(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		App string `json:"app"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&body); err != nil && err != io.EOF {
+			writeErr(w, http.StatusBadRequest, "请求格式错误")
+			return
+		}
+	}
 	cfg := s.d.Store.Get()
-	ticket, err := s.qr.Start(r.Context(), cfg.QRApp)
+	explicitApp := strings.TrimSpace(body.App)
+	app := explicitApp
+	if app == "" {
+		app = strings.TrimSpace(cfg.QRApp)
+		if !pan115.IsValidQRApp(app) {
+			app = pan115.DefaultQRAppForOS(runtime.GOOS)
+		}
+	} else if !pan115.IsValidQRApp(app) {
+		writeErr(w, http.StatusBadRequest, "不支持的登录终端通道: "+app)
+		return
+	}
+	ticket, err := s.qrStartFn(r.Context(), app)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	if app != cfg.QRApp {
+		if err := s.d.Store.Update(func(c *config.Config) {
+			c.QRApp = app
+		}); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	s.mu.Lock()
 	s.ticket = &ticket
@@ -1066,35 +1103,55 @@ func (s *Server) handleQRStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
+	wantUID := strings.TrimSpace(r.URL.Query().Get("uid"))
 	s.mu.Lock()
-	ticket := s.ticket
+	var ticket pan115.QRTicket
+	hasTicket := s.ticket != nil
+	if hasTicket {
+		ticket = *s.ticket
+	}
 	s.mu.Unlock()
-	if ticket == nil {
+	if !hasTicket {
 		writeErr(w, http.StatusBadRequest, "请先生成二维码")
 		return
 	}
-	status, err := s.qr.Poll(r.Context(), *ticket)
+	if wantUID != "" && ticket.UID != wantUID {
+		writeJSON(w, http.StatusOK, map[string]any{"status": pan115.QRExpired})
+		return
+	}
+	status, err := s.qr.Poll(r.Context(), ticket)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	if status == pan115.QRConfirmed {
-		sess, err := s.qr.Finish(r.Context(), *ticket)
+		// 若轮询期间已切换到新二维码，则忽略旧票据的确认结果，防止覆盖新会话通道。
+		s.mu.Lock()
+		stillCurrent := s.ticket != nil && s.ticket.UID == ticket.UID
+		s.mu.Unlock()
+		if !stillCurrent {
+			writeJSON(w, http.StatusOK, map[string]any{"status": pan115.QRExpired})
+			return
+		}
+		sess, err := s.qr.Finish(r.Context(), ticket)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err.Error())
 			return
 		}
-		if err := s.applySession(sess); err != nil {
+		if err := s.applySession(sess, ticket.App); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		s.mu.Lock()
-		s.ticket = nil
+		if s.ticket != nil && s.ticket.UID == ticket.UID {
+			s.ticket = nil
+		}
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":    status,
-			"user_id":   sess.UserID,
-			"user_name": sess.UserName,
+			"status":      status,
+			"user_id":     sess.UserID,
+			"user_name":   sess.UserName,
+			"session_app": ticket.App,
 		})
 		return
 	}
@@ -1119,11 +1176,45 @@ func (s *Server) handleCookieImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "Cookie 验证失败: "+err.Error())
 		return
 	}
-	if err := s.applySession(pan115.Session{Cookie: cookie, UserName: "Cookie 会话"}); err != nil {
+	if err := s.applySession(pan115.Session{Cookie: cookie, UserName: "Cookie 会话"}, ""); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleCookieExport(w http.ResponseWriter, r *http.Request) {
+	if !isSameOriginRequest(r) {
+		writeErr(w, http.StatusForbidden, "拒绝跨站导出登录凭证")
+		return
+	}
+	cfg := s.d.Store.Get()
+	if strings.TrimSpace(cfg.Cookie) == "" {
+		writeErr(w, http.StatusBadRequest, "当前未登录 115 账号")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cookie":      cfg.Cookie,
+		"session_app": cfg.SessionApp,
+	})
+}
+
+func isSameOriginRequest(r *http.Request) bool {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
@@ -1132,7 +1223,11 @@ func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
 		cfg.Cookie = ""
 		cfg.UserID = ""
 		cfg.UserName = ""
+		cfg.SessionApp = ""
 	})
+	s.mu.Lock()
+	s.ticket = nil
+	s.mu.Unlock()
 	s.d.Pan.Raw().SetCookie("")
 	s.d.Pan.ClearCache()
 	s.d.VFS.Chunks().Clear()
@@ -1309,11 +1404,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) applySession(sess pan115.Session) error {
+func (s *Server) applySession(sess pan115.Session, sessionApp string) error {
 	if err := s.d.Store.Update(func(cfg *config.Config) {
 		cfg.Cookie = sess.Cookie
 		cfg.UserID = sess.UserID
 		cfg.UserName = sess.UserName
+		cfg.SessionApp = strings.TrimSpace(sessionApp)
 	}); err != nil {
 		return err
 	}

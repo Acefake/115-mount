@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -168,5 +170,141 @@ func TestAdmin_QuickMountFlow(t *testing.T) {
 	_ = store.Update(func(c *config.Config) { c.Cookie = "" })
 	if _, err := srv.mountAfterDriverReady("default", false); err == nil {
 		t.Fatalf("expected mountAfterDriverReady to abort after logout")
+	}
+}
+
+func TestAdmin_QRAppSwitchAndCookieExport(t *testing.T) {
+	// 防止 config 与 pan115 的默认系统通道定义漂移。
+	for _, goos := range []string{"windows", "darwin", "linux"} {
+		if config.DefaultQRAppForOS(goos) != pan115.DefaultQRAppForOS(goos) {
+			t.Fatalf("default QR app mismatch for %s: config=%q pan115=%q", goos, config.DefaultQRAppForOS(goos), pan115.DefaultQRAppForOS(goos))
+		}
+	}
+
+	srv, store, _ := newTestAdmin(t)
+	srv.qrStartFn = func(_ context.Context, app string) (pan115.QRTicket, error) {
+		return pan115.QRTicket{UID: "u1", App: app, ImageURL: "https://example.invalid/qr"}, nil
+	}
+	h := srv.Handler()
+
+	// 1. 显式传入无效通道应被拒绝 (400)
+	req := httptest.NewRequest(http.MethodPost, "/api/login/qr/start", bytes.NewBufferString(`{"app":"bad_app"}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid qr app, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 1b. 旧配置里若残留非法 qr_app，空请求体应自动回退到当前系统默认通道并修复配置
+	_ = store.Update(func(c *config.Config) { c.QRApp = "legacy_invalid" })
+	req = httptest.NewRequest(http.MethodPost, "/api/login/qr/start", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 fallback for invalid stored qr_app, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got, want := store.Get().QRApp, pan115.DefaultQRAppForOS(runtime.GOOS); got != want {
+		t.Fatalf("expected repaired qr_app=%q, got %q", want, got)
+	}
+
+	// 2. 有效通道应成功生成二维码并持久化到配置
+	req = httptest.NewRequest(http.MethodPost, "/api/login/qr/start", bytes.NewBufferString(`{"app":"wechatmini"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid qr app, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := store.Get().QRApp; got != "wechatmini" {
+		t.Fatalf("expected persisted qr_app=wechatmini, got %q", got)
+	}
+
+	// 2b. 上游生成失败时不应覆盖已持久化通道
+	origStart := srv.qrStartFn
+	srv.qrStartFn = func(_ context.Context, _ string) (pan115.QRTicket, error) {
+		return pan115.QRTicket{}, errors.New("upstream down")
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/login/qr/start", bytes.NewBufferString(`{"app":"tv"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on upstream failure, got %d", rec.Code)
+	}
+	if got := store.Get().QRApp; got != "wechatmini" {
+		t.Fatalf("qr_app should remain wechatmini after failed start, got %q", got)
+	}
+	srv.qrStartFn = origStart
+
+	// 3. 空请求体应向后兼容并沿用已保存通道；旧 uid 轮询应返回 expired 不干扰当前票据
+	req = httptest.NewRequest(http.MethodPost, "/api/login/qr/start", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for empty qr start body, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var ticket pan115.QRTicket
+	if err := json.Unmarshal(rec.Body.Bytes(), &ticket); err != nil || ticket.App != "wechatmini" {
+		t.Fatalf("expected ticket app wechatmini, got %+v err=%v", ticket, err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/login/qr/poll?uid=stale_uid", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"expired"`)) {
+		t.Fatalf("expected stale uid poll to return expired, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. 未登录时导出凭证应返回 400
+	req = httptest.NewRequest(http.MethodPost, "/api/login/cookie/export", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when exporting cookie while logged out, got %d", rec.Code)
+	}
+
+	// 5. 登录后：/api/status 不泄露原始 Cookie；跨站 Origin 导出被拒绝 (403)；同源导出成功且带 no-store
+	const secretCookie = "UID=123_A1_1; CID=abc; SEID=xyz"
+	_ = store.Update(func(c *config.Config) {
+		c.Cookie = secretCookie
+		c.SessionApp = "wechatmini"
+	})
+	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status failed: %d", rec.Code)
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte(secretCookie)) {
+		t.Fatalf("/api/status must not leak raw cookie")
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:11580/api/login/cookie/export", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin export, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:11580/api/login/cookie/export", nil)
+	req.Header.Set("Origin", "http://127.0.0.1:11580")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cookie export failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store, got %q", cc)
+	}
+	if pragma := rec.Header().Get("Pragma"); pragma != "no-cache" {
+		t.Fatalf("expected Pragma: no-cache, got %q", pragma)
+	}
+	var exp struct {
+		Cookie     string `json:"cookie"`
+		SessionApp string `json:"session_app"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &exp); err != nil {
+		t.Fatalf("decode export: %v", err)
+	}
+	if exp.Cookie != secretCookie || exp.SessionApp != "wechatmini" {
+		t.Fatalf("unexpected export response: %+v", exp)
 	}
 }

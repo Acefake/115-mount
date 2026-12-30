@@ -7,10 +7,23 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 )
+
+// DefaultQRAppForOS 按操作系统返回默认扫码终端通道，避免 Windows / macOS / Linux 互顶。
+func DefaultQRAppForOS(goos string) string {
+	switch goos {
+	case "windows":
+		return "alipaymini"
+	case "darwin":
+		return "wechatmini"
+	default:
+		return "tv"
+	}
+}
 
 // MountConfig 描述一个本地挂载点配置（支持多挂载点与独立只读锁）。
 type MountConfig struct {
@@ -85,9 +98,10 @@ type Config struct {
 	StrmTasks []StrmConfig    `json:"strm_tasks,omitempty"`
 
 	// Session 信息，文件以 0600 权限落盘。
-	Cookie   string `json:"cookie,omitempty"`
-	UserID   string `json:"user_id,omitempty"`
-	UserName string `json:"user_name,omitempty"`
+	Cookie     string `json:"cookie,omitempty"`
+	UserID     string `json:"user_id,omitempty"`
+	UserName   string `json:"user_name,omitempty"`
+	SessionApp string `json:"session_app,omitempty"`
 }
 
 // DefaultCacheDir 返回默认 L2 磁盘分片缓存目录。
@@ -127,7 +141,7 @@ func Default() Config {
 		MountPoint:        "",
 		MountAuto:         false,
 		ReadOnly:          true, // 默认开启防误删只读锁，可按挂载点或全局关闭
-		QRApp:             "qandroid",
+		QRApp:             DefaultQRAppForOS(runtime.GOOS),
 		DirCacheTTL:       60,
 		URLCacheTTL:       3600,
 		ChunkSizeKB:       4096, // 4 MB 分片
@@ -210,8 +224,10 @@ func normalize(cfg *Config) {
 	if cfg.RootCID == "" {
 		cfg.RootCID = "0"
 	}
-	if cfg.QRApp == "" {
+	if strings.TrimSpace(cfg.QRApp) == "" {
 		cfg.QRApp = def.QRApp
+	} else {
+		cfg.QRApp = strings.TrimSpace(cfg.QRApp)
 	}
 	if cfg.DirCacheTTL <= 0 {
 		cfg.DirCacheTTL = def.DirCacheTTL
