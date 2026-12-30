@@ -156,6 +156,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":          s.d.Version,
 		"logged_in":        cfg.Cookie != "",
+		"auth_expired":     cfg.Cookie != "" && s.d.Pan.Raw().AuthExpired(),
 		"user_id":          cfg.UserID,
 		"user_name":        cfg.UserName,
 		"space":            space,
@@ -299,7 +300,7 @@ func (s *Server) handleSaveMount(w http.ResponseWriter, r *http.Request) {
 		body.ID = fmt.Sprintf("m-%d", time.Now().UnixMilli())
 	}
 	if body.Name == "" {
-		body.Name = "115"
+		body.Name = "YM-DRIVE"
 	}
 	if body.RootCID == "" {
 		body.RootCID = "0"
@@ -536,7 +537,7 @@ func (s *Server) ensureQuickMountConfig(readOnly bool) (config.MountConfig, erro
 		}
 		target = config.MountConfig{
 			ID:         "default",
-			Name:       "115 网盘",
+			Name:       "YM-DRIVE",
 			RootCID:    cfg.RootCID,
 			MountPoint: mp,
 			ReadOnly:   readOnly,
@@ -937,7 +938,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleLogsExport(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="115-mount-diagnostics.log"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="YM-DRIVE-diagnostics.log"`)
 	if s.d.Logs != nil {
 		_, _ = io.WriteString(w, s.d.Logs.ExportText())
 	}
@@ -1138,7 +1139,7 @@ func (s *Server) handleMount(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.d.Mounter.MountSpec(mount.Spec{
 		ID:         "default",
-		Name:       "115 网盘",
+		Name:       "YM-DRIVE",
 		RootCID:    cid,
 		MountPoint: mp,
 		ReadOnly:   ro,

@@ -7,15 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Acefake/115-mount/internal/pan115"
@@ -26,13 +27,14 @@ import (
 
 // Server 提供 WebDAV 服务，支持只读防误删锁及可选读写（MKCOL/MOVE/DELETE/PUT）。
 type Server struct {
-	fs      *vfs.FS
-	uploads *upload.Queue
-	prefix  string
-	mu      sync.RWMutex
-	user    string
-	pass    string
-	ro      bool
+	fs          *vfs.FS
+	uploads     *upload.Queue
+	prefix      string
+	mu          sync.RWMutex
+	user        string
+	pass        string
+	ro          bool
+	lastLogNano atomic.Int64
 }
 
 // New 创建 WebDAV Handler。
@@ -95,18 +97,19 @@ func (s *Server) isReadOnly() bool {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !s.checkAuth(r) {
-		w.Header().Set("WWW-Authenticate", `Basic realm="115-mount"`)
+		w.Header().Set("WWW-Authenticate", `Basic realm="YM-DRIVE"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 
 	ro := s.isReadOnly()
-	w.Header().Set("DAV", "1, 2")
 	w.Header().Set("MS-Author-Via", "DAV")
 	if ro {
+		w.Header().Set("DAV", "1")
 		w.Header().Set("Allow", "OPTIONS, PROPFIND, GET, HEAD")
 	} else {
-		w.Header().Set("Allow", "OPTIONS, PROPFIND, GET, HEAD, MKCOL, MOVE, DELETE, PUT")
+		w.Header().Set("DAV", "1, 2")
+		w.Header().Set("Allow", "OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, MKCOL, MOVE, DELETE, PUT, LOCK, UNLOCK")
 	}
 
 	rel := strings.TrimPrefix(r.URL.Path, s.prefix)
@@ -127,31 +130,113 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleGet(w, r, rel)
 	case "MKCOL":
 		if ro {
-			http.Error(w, "115-mount WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			http.Error(w, "YM-DRIVE WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
 			return
 		}
 		s.handleMkcol(w, r, rel)
 	case "MOVE":
 		if ro {
-			http.Error(w, "115-mount WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			http.Error(w, "YM-DRIVE WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
 			return
 		}
 		s.handleMove(w, r, rel)
 	case http.MethodDelete:
 		if ro {
-			http.Error(w, "115-mount WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			http.Error(w, "YM-DRIVE WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
 			return
 		}
 		s.handleDelete(w, r, rel)
 	case http.MethodPut:
 		if ro {
-			http.Error(w, "115-mount WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			http.Error(w, "YM-DRIVE WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
 			return
 		}
 		s.handlePut(w, r, rel)
+	case "LOCK":
+		if ro {
+			http.Error(w, "YM-DRIVE WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleLock(w, r)
+	case "UNLOCK":
+		if ro {
+			http.Error(w, "YM-DRIVE WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case "PROPPATCH":
+		if ro {
+			http.Error(w, "YM-DRIVE WebDAV 当前为只读模式", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleProppatch(w, r, rel)
 	default:
 		http.Error(w, "不支持的 WebDAV 方法", http.StatusMethodNotAllowed)
 	}
+}
+
+var lockSeq atomic.Uint64
+
+func (s *Server) handleLock(w http.ResponseWriter, r *http.Request) {
+	if r.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64<<10))
+	}
+	token := fmt.Sprintf("opaquelocktoken:115mount-%d-%d", time.Now().UnixNano(), lockSeq.Add(1))
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.Header().Set("Lock-Token", "<"+token+">")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:prop xmlns:D="DAV:">
+  <D:lockdiscovery>
+    <D:activelock>
+      <D:locktype><D:write/></D:locktype>
+      <D:lockscope><D:exclusive/></D:lockscope>
+      <D:depth>0</D:depth>
+      <D:timeout>Second-600</D:timeout>
+      <D:locktoken><D:href>%s</D:href></D:locktoken>
+    </D:activelock>
+  </D:lockdiscovery>
+</D:prop>`, token)
+}
+
+type proppatchMultistatus struct {
+	XMLName   xml.Name            `xml:"D:multistatus"`
+	Xmlns     string              `xml:"xmlns:D,attr"`
+	Responses []proppatchResponse `xml:"D:response"`
+}
+
+type proppatchResponse struct {
+	Href     string            `xml:"D:href"`
+	Propstat proppatchPropstat `xml:"D:propstat"`
+}
+
+type proppatchPropstat struct {
+	Prop   struct{} `xml:"D:prop"`
+	Status string   `xml:"D:status"`
+}
+
+func (s *Server) handleProppatch(w http.ResponseWriter, r *http.Request, rel string) {
+	if r.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64<<10))
+	}
+	ms := proppatchMultistatus{
+		Xmlns: "DAV:",
+		Responses: []proppatchResponse{{
+			Href: s.prefix + encodeDAVPath(rel),
+			Propstat: proppatchPropstat{
+				Status: "HTTP/1.1 200 OK",
+			},
+		}},
+	}
+	payload, err := xml.MarshalIndent(ms, "", "  ")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.WriteHeader(http.StatusMultiStatus)
+	_, _ = w.Write([]byte(xml.Header))
+	_, _ = w.Write(payload)
 }
 
 func (s *Server) writableFS() *vfs.FS {
@@ -357,7 +442,7 @@ type davPropstat struct {
 type davProp struct {
 	DisplayName   string          `xml:"D:displayname"`
 	ResourceType  davResourceType `xml:"D:resourcetype"`
-	ContentLength int64           `xml:"D:getcontentlength,omitempty"`
+	ContentLength *int64          `xml:"D:getcontentlength,omitempty"`
 	ContentType   string          `xml:"D:getcontenttype,omitempty"`
 	LastModified  string          `xml:"D:getlastmodified,omitempty"`
 }
@@ -366,7 +451,29 @@ type davResourceType struct {
 	Collection *struct{} `xml:"D:collection,omitempty"`
 }
 
+// isOSProbePath 识别 Windows/macOS 资源管理器频繁探测的虚拟元数据文件，
+// 直接返回 404 避免在冷启动或异常时反复穿透到 115 接口。
+func isOSProbePath(rel string) bool {
+	if rel == "/" {
+		return false
+	}
+	base := strings.ToLower(path.Base(rel))
+	if strings.HasPrefix(base, "._") {
+		return true
+	}
+	switch base {
+	case "desktop.ini", "autorun.inf", "thumbs.db", ".ds_store", ".spotlight-v100", ".trashes", ".fseventsd":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, rel string) {
+	if isOSProbePath(rel) {
+		http.NotFound(w, r)
+		return
+	}
 	ctx := r.Context()
 	node, err := s.fs.Resolve(ctx, rel)
 	if err != nil {
@@ -427,7 +534,8 @@ func (s *Server) entryResponse(rel string, entry provider.Entry) davResponse {
 	if entry.IsDir {
 		prop.ResourceType.Collection = &struct{}{}
 	} else {
-		prop.ContentLength = entry.Size
+		sz := entry.Size
+		prop.ContentLength = &sz
 		if ct := mime.TypeByExtension(path.Ext(entry.Name)); ct != "" {
 			prop.ContentType = ct
 		} else {
@@ -444,6 +552,10 @@ func (s *Server) entryResponse(rel string, entry provider.Entry) davResponse {
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, rel string) {
+	if isOSProbePath(rel) {
+		http.NotFound(w, r)
+		return
+	}
 	ctx := r.Context()
 	node, err := s.fs.Resolve(ctx, rel)
 	if err != nil {
@@ -460,8 +572,6 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, rel string) {
 	} else {
 		w.Header().Set("Content-Type", "application/octet-stream")
 	}
-	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
 
 	seeker := &vfsReadSeeker{
 		ctx:  ctx,
@@ -471,6 +581,17 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, rel string) {
 	http.ServeContent(w, r, entry.Name, entry.ModTime, seeker)
 }
 
+func (s *Server) logErrorThrottled(format string, args ...any) {
+	now := time.Now().UnixNano()
+	prev := s.lastLogNano.Load()
+	if now-prev < int64(5*time.Second) {
+		return
+	}
+	if s.lastLogNano.CompareAndSwap(prev, now) {
+		log.Printf(format, args...)
+	}
+}
+
 func (s *Server) writeErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, vfs.ErrNotFound):
@@ -478,8 +599,16 @@ func (s *Server) writeErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, vfs.ErrReadOnly):
 		http.Error(w, err.Error(), http.StatusMethodNotAllowed)
 	case errors.Is(err, pan115.ErrAuthRequired):
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		// 不返回 401，避免 Windows MiniRedir/Finder 误以为 WebDAV 凭据错误而反复弹出系统密码框。
+		s.logErrorThrottled("[webdav] 115 会话已过期，请打开管理面板重新扫码登录")
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	case errors.Is(err, pan115.ErrRateLimited):
+		s.logErrorThrottled("[webdav] 115 限频退避中: %v", err)
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 	default:
+		s.logErrorThrottled("[webdav] 操作失败: %v", err)
 		http.Error(w, fmt.Sprintf("115 操作失败: %v", err), http.StatusBadGateway)
 	}
 }

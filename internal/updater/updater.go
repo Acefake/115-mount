@@ -156,6 +156,14 @@ func AssetNameFor(goos, goarch string) string {
 	if goos == "windows" {
 		ext = ".exe"
 	}
+	return fmt.Sprintf("YM-DRIVE-%s-%s%s", goos, goarch, ext)
+}
+
+func legacyAssetNameFor(goos, goarch string) string {
+	ext := ""
+	if goos == "windows" {
+		ext = ".exe"
+	}
 	return fmt.Sprintf("115-mount-%s-%s%s", goos, goarch, ext)
 }
 
@@ -211,7 +219,7 @@ func (u *Updater) Check(ctx context.Context) (Status, error) {
 		return u.fail(err)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "115-mount/"+u.currentVersion)
+	req.Header.Set("User-Agent", "YM-DRIVE/"+u.currentVersion)
 
 	resp, err := u.httpClient.Do(req)
 	if err != nil {
@@ -238,14 +246,21 @@ func (u *Updater) Check(ctx context.Context) (Status, error) {
 
 	latest := normalizeVersion(rel.TagName)
 	targetAsset := AssetNameFor(runtime.GOOS, runtime.GOARCH)
-	var assetURL, checksumURL string
+	legacyAsset := legacyAssetNameFor(runtime.GOOS, runtime.GOARCH)
+	var assetURL, legacyURL, checksumURL string
 	for _, a := range rel.Assets {
-		if a.Name == targetAsset {
+		switch a.Name {
+		case targetAsset:
 			assetURL = a.BrowserDownloadURL
-		}
-		if a.Name == "sha256sum.txt" {
+		case legacyAsset:
+			legacyURL = a.BrowserDownloadURL
+		case "sha256sum.txt":
 			checksumURL = a.BrowserDownloadURL
 		}
+	}
+	if assetURL == "" && legacyURL != "" {
+		assetURL = legacyURL
+		targetAsset = legacyAsset
 	}
 
 	if CompareVersion(latest, u.currentVersion) <= 0 {
@@ -378,7 +393,7 @@ func (u *Updater) fetchExpectedHashOnce(ctx context.Context, checksumURL, assetN
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "115-mount/"+u.currentVersion)
+	req.Header.Set("User-Agent", "YM-DRIVE/"+u.currentVersion)
 	resp, err := u.httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("下载校验文件失败: %w", err)
@@ -416,7 +431,7 @@ func (u *Updater) downloadToFileOnce(ctx context.Context, downloadURL, dstPath s
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "115-mount/"+u.currentVersion)
+	req.Header.Set("User-Agent", "YM-DRIVE/"+u.currentVersion)
 	resp, err := dlClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("下载更新包失败: %w", err)

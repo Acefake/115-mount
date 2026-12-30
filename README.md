@@ -1,10 +1,10 @@
-# 115-mount
+# YM-DRIVE
 
 轻量、独立、高性能的 **115 网盘跨平台挂载客户端**（对标迷你版 CloudDrive），支持 **macOS / Windows / Linux / Docker NAS**，内置系统托盘与自动更新。
 
-## 核心特性（v0.3.0）
+## 核心特性（v0.3.2）
 
-- **一键挂载到本地盘符**：支持管理面板与系统托盘一键挂载；自动检测并（在 Windows 上）自动安装 WinFsp 驱动、挑选空闲盘符（优先 `X:`）、以读写模式挂载并打开文件资源管理器，装完驱动无需重启程序。
+- **一键挂载到本地盘符（含 Windows 免驱动回退）**：支持管理面板与系统托盘一键挂载；自动检测并安装驱动（Windows WinFsp / macOS FUSE-T），若 Windows 安全软件/防泄密拦截内核驱动，自动无缝切换至系统内置免驱动 WebDAV 盘符映射（卷标直接显示为 `YM-DRIVE (X:)`），零第三方驱动即可高速读写。
 - **本地盘符 / 目录挂载**：基于 `cgofuse` 支持 macOS（macFUSE / FUSE-T）、Windows（WinFsp，免 CGO）、Linux（libfuse），支持**多挂载点并发**与独立**只读防误删锁**。
 - **零驱动 WebDAV**：内置支持 HTTP Range、Basic Auth 与全量可读写（`MKCOL` / `MOVE` / `DELETE` / `PUT`）的 WebDAV 服务。
 - **三级极致性能缓存**：

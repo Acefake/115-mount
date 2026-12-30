@@ -3,6 +3,7 @@ package webdav
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -98,13 +99,18 @@ func TestWebDAVServer_PropfindRangeAndReadOnly(t *testing.T) {
 		t.Fatalf("expected '115', got %q", rec.Body.String())
 	}
 
-	// 只读模式下 MKCOL 应返回 405
-	req = httptest.NewRequest("MKCOL", "/dav/newdir", nil)
-	req.SetBasicAuth("admin", "secret")
-	rec = httptest.NewRecorder()
-	dav.ServeHTTP(rec, req)
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("expected 405 on MKCOL in RO mode, got %d", rec.Code)
+	// 只读模式下 MKCOL / LOCK / PROPPATCH / UNLOCK 均应返回 405 且通告 DAV: 1
+	for _, method := range []string{"MKCOL", "LOCK", "PROPPATCH", "UNLOCK"} {
+		req = httptest.NewRequest(method, "/dav/newdir", nil)
+		req.SetBasicAuth("admin", "secret")
+		rec = httptest.NewRecorder()
+		dav.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("expected 405 on %s in RO mode, got %d", method, rec.Code)
+		}
+		if got := rec.Header().Get("DAV"); got != "1" {
+			t.Fatalf("expected DAV: 1 in RO mode, got %q", got)
+		}
 	}
 
 	// 关闭只读锁后 MKCOL 应返回 201
@@ -115,6 +121,42 @@ func TestWebDAVServer_PropfindRangeAndReadOnly(t *testing.T) {
 	dav.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 on MKCOL in RW mode, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Windows MiniRedir 所需的 LOCK / PROPPATCH / UNLOCK（含 & 字符文件名必须输出合法 XML）
+	req = httptest.NewRequest("LOCK", "/dav/Tom%20&%20Jerry.mp4", nil)
+	req.SetBasicAuth("admin", "secret")
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Lock-Token") == "" {
+		t.Fatalf("expected 200 with Lock-Token, got %d token=%q", rec.Code, rec.Header().Get("Lock-Token"))
+	}
+
+	req = httptest.NewRequest("PROPPATCH", "/dav/Tom%20&%20Jerry.mp4", nil)
+	req.SetBasicAuth("admin", "secret")
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMultiStatus {
+		t.Fatalf("expected 207 on PROPPATCH, got %d", rec.Code)
+	}
+	var parsed struct {
+		Responses []struct {
+			Href string `xml:"href"`
+		} `xml:"response"`
+	}
+	if err := xml.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("PROPPATCH returned invalid XML for filename with &: %v\nbody=%s", err, rec.Body.String())
+	}
+	if len(parsed.Responses) != 1 || parsed.Responses[0].Href != "/dav/Tom%20&%20Jerry.mp4" {
+		t.Fatalf("unexpected PROPPATCH parsed href: %+v", parsed)
+	}
+
+	req = httptest.NewRequest("UNLOCK", "/dav/Tom%20&%20Jerry.mp4", nil)
+	req.SetBasicAuth("admin", "secret")
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 on UNLOCK, got %d", rec.Code)
 	}
 }
 
@@ -190,3 +232,66 @@ func TestWebDAVServer_PutStagingImmediateReadAndPropfind(t *testing.T) {
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, context.Canceled }
+
+func TestWebDAVServer_OSProbeShortCircuitAndZeroByteAndAuth503(t *testing.T) {
+	apiCalls := 0
+	mock115 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls++
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"state": false,
+			"errNo": 990001,
+			"error": "登录超时，请重新登录。",
+		})
+	}))
+	defer mock115.Close()
+
+	raw := pan115.NewClient("UID=1", 0)
+	raw.SetBaseURL(mock115.URL)
+	cc := pan115.NewCachedClient(raw, time.Minute, time.Hour)
+	st := vfs.NewStagingStore(t.TempDir(), 10<<20)
+	v := vfs.New(cc, "0", nil, false)
+	v.SetStaging(st)
+	q := upload.NewQueueWithBackend(cc, noopUploadBackend{}, st, upload.Config{Concurrency: 1, Debounce: 5 * time.Second})
+	defer q.Close()
+	dav := New(v, q, "/dav", "", "", false)
+
+	// OS 虚拟探测文件必须直接 404 且 0 次穿透到 115 接口
+	for _, p := range []string{"/dav/Desktop.ini", "/dav/AutoRun.inf", "/dav/Thumbs.db", "/dav/.DS_Store", "/dav/._sample.txt"} {
+		req := httptest.NewRequest("PROPFIND", p, nil)
+		rec := httptest.NewRecorder()
+		dav.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for OS probe %s, got %d", p, rec.Code)
+		}
+	}
+	if apiCalls != 0 {
+		t.Fatalf("expected 0 upstream 115 calls for OS probes, got %d", apiCalls)
+	}
+
+	// 115 上游会话过期时返回 503（而非触发 WebDAV 客户端密码弹窗的 401）
+	req := httptest.NewRequest("PROPFIND", "/dav/", nil)
+	req.Header.Set("Depth", "1")
+	rec := httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when upstream 115 auth expired, got %d", rec.Code)
+	}
+
+	// 0 字节文件 PUT 后 PROPFIND 应显式输出 <D:getcontentlength>0</D:getcontentlength>
+	req = httptest.NewRequest(http.MethodPut, "/dav/empty.txt", strings.NewReader(""))
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for 0-byte PUT, got %d", rec.Code)
+	}
+	req = httptest.NewRequest("PROPFIND", "/dav/empty.txt", nil)
+	req.Header.Set("Depth", "0")
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMultiStatus {
+		t.Fatalf("expected 207 for 0-byte PROPFIND, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "<D:getcontentlength>0</D:getcontentlength>") {
+		t.Fatalf("expected explicit 0 getcontentlength in PROPFIND: %s", rec.Body.String())
+	}
+}

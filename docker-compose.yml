@@ -1,7 +1,7 @@
 services:
-  115-mount:
+  ym-drive:
     build: .
-    container_name: 115-mount
+    container_name: ym-drive
     restart: unless-stopped
     # 如需将 115 挂载为宿主机可见目录，保留以下 FUSE 权限与 rshared 传播
     cap_add:

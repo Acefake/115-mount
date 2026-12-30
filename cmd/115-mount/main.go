@@ -28,11 +28,12 @@ import (
 )
 
 // version 可通过 -ldflags "-X main.version=x.y.z" 在发版时注入。
-var version = "0.3.1"
+var version = "0.3.2"
 
 func main() {
 	ringLog := diag.NewRingLog(500)
-	log.SetOutput(io.MultiWriter(os.Stderr, ringLog))
+	// ringLog 放在首位，避免 Windows -H=windowsgui 下 os.Stderr 句柄无效导致 MultiWriter 短路吞日志。
+	log.SetOutput(io.MultiWriter(ringLog, os.Stderr))
 
 	var (
 		cfgPath    = flag.String("config", "", "配置文件路径（默认位于系统用户配置目录）")
@@ -46,7 +47,7 @@ func main() {
 	flag.Parse()
 
 	if *showVer {
-		fmt.Printf("115-mount v%s\n", version)
+		fmt.Printf("YM-DRIVE v%s\n", version)
 		return
 	}
 
@@ -184,7 +185,7 @@ func main() {
 	}
 
 	adminURL := "http://" + cfg.ListenAddr + "/"
-	log.Printf("115-mount v%s 启动成功", version)
+	log.Printf("YM-DRIVE v%s 启动成功", version)
 	log.Printf("配置文件: %s", store.Path())
 	log.Printf("管理面板: %s", adminURL)
 	log.Printf("WebDAV  : http://%s%s (user=%s pass=%s)", cfg.ListenAddr, davPrefix, cfg.WebDAVUser, cfg.WebDAVPass)

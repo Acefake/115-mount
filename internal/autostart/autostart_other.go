@@ -9,7 +9,10 @@ import (
 	"runtime"
 )
 
-const macPlistName = "com.acefake.115mount.plist"
+const (
+	macPlistName       = "com.acefake.ymdrive.plist"
+	legacyMacPlistName = "com.acefake.115mount.plist"
+)
 
 func isEnabledPlatform() bool {
 	switch runtime.GOOS {
@@ -53,6 +56,9 @@ func setMac(exe string, enable bool) error {
 		return err
 	}
 	if !enable {
+		if home, hErr := os.UserHomeDir(); hErr == nil {
+			_ = os.Remove(filepath.Join(home, "Library", "LaunchAgents", legacyMacPlistName))
+		}
 		err := os.Remove(p)
 		if os.IsNotExist(err) {
 			return nil
@@ -67,7 +73,7 @@ func setMac(exe string, enable bool) error {
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.acefake.115mount</string>
+  <string>com.acefake.ymdrive</string>
   <key>ProgramArguments</key>
   <array>
     <string>%s</string>
@@ -107,7 +113,7 @@ func setLinux(exe string, enable bool) error {
 	}
 	desktop := fmt.Sprintf(`[Desktop Entry]
 Type=Application
-Name=115-mount
+Name=YM-DRIVE
 Exec=%s
 X-GNOME-Autostart-enabled=true
 `, exe)

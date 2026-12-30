@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>115-mount</title>
+  <title>YM-DRIVE</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -1063,7 +1063,7 @@
           <line x1="7" y1="7.5" x2="7.01" y2="7.5" />
           <line x1="7" y1="16.5" x2="7.01" y2="16.5" />
         </svg>
-        <span class="brand-name">115-mount</span>
+        <span class="brand-name">YM-DRIVE</span>
         <span id="verTag" class="brand-ver"></span>
       </div>
 
@@ -1121,6 +1121,14 @@
           </div>
         </div>
 
+        <div id="authExpiredBanner" class="notice warn" role="alert">
+          <div class="notice-body">
+            <div class="notice-title">115 登录会话已过期</div>
+            <div class="notice-desc">当前设备的登录凭证已失效（可能因同账号在其他设备扫码顶号），本地盘无法读写，请重新扫码登录。</div>
+          </div>
+          <button class="btn btn-primary" id="reloginBtn">重新登录</button>
+        </div>
+
         <div id="driverInstallBanner" class="notice info" role="status">
           <div class="notice-body">
             <div id="driverInstallTitle" class="notice-title">正在准备本地挂载驱动…</div>
@@ -1153,7 +1161,7 @@
               <div class="frame-pad" id="accountSignedIn" style="display:none;">
                 <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
                   <div style="display:flex; align-items:center; gap:8px;">
-                    <span class="dot ok"></span>
+                    <span id="acctStatusDot" class="dot ok"></span>
                     <strong id="acctDisplayName"></strong>
                   </div>
                   <span id="acctSpaceText" class="muted-text" style="font-variant-numeric:tabular-nums;"></span>
@@ -1346,7 +1354,7 @@
               <div class="setting-row">
                 <div class="setting-info">
                   <div class="setting-name">开机自启</div>
-                  <div class="setting-desc">登录系统后自动启动 115-mount 服务与自动挂载项</div>
+                  <div class="setting-desc">登录系统后自动启动 YM-DRIVE 服务与自动挂载项</div>
                 </div>
                 <div class="setting-control">
                   <label class="switch" aria-label="开机自启">
@@ -1804,6 +1812,23 @@
       btn.onclick = () => switchTab(btn.dataset.tab);
     });
     $('sidebarAcctBtn').onclick = () => switchTab('overview');
+    $('reloginBtn').onclick = () => {
+      askConfirm(
+        '重新扫码登录',
+        '当前 115 登录会话已过期。确认后将清理失效会话并打开扫码登录（已挂载盘符需在重登后重新挂载）。',
+        '去重新登录',
+        async () => {
+          try {
+            await api('/api/logout', { method: 'POST' });
+            switchTab('overview');
+            await refresh();
+            $('qrBtn').click();
+          } catch (e) {
+            showToast(e.message);
+          }
+        }
+      );
+    };
 
     // 确认弹窗
     function askConfirm(title, desc, okLabel, fn) {
@@ -1954,6 +1979,7 @@
             <span>CID ${esc(m.root_cid)}</span>
             <span>→</span>
             <code class="inline">${esc(m.mount_point)}</code>
+            ${live.mounted && live.backend === 'webdav-win' ? '<span title="WinFsp 内核驱动受安全策略限制，已自动通过 Windows 内置 WebDAV 映射本地盘符（零第三方驱动）">· 免驱动模式</span>' : ''}
             ${m.auto_mount ? '<span>· 自动挂载</span>' : ''}
             ${live.last_error ? `<span class="err-text">${esc(live.last_error)}</span>` : ''}
           </div>
@@ -2244,7 +2270,7 @@
         const s = await api('/api/status');
         lastStatus = s;
         platformName = (s.mount && s.mount.platform) || 'windows';
-        $('verTag').textContent = 'v' + (s.version || '0.3.1');
+        $('verTag').textContent = 'v' + (s.version || '0.3.2');
         $('autostartChk').checked = !!s.autostart;
         renderUpdate(s.update, s.version);
 
@@ -2255,6 +2281,12 @@
           $('throttleBanner').classList.remove('show');
         }
 
+        if (s.logged_in && s.auth_expired) {
+          $('authExpiredBanner').classList.add('show');
+        } else {
+          $('authExpiredBanner').classList.remove('show');
+        }
+
         renderDriverInstall(s);
         renderQuickMountButtons(s);
 
@@ -2262,12 +2294,13 @@
         const dot = $('sidebarDot');
         if (s.logged_in) {
           const name = s.user_name || s.user_id || '115 用户';
-          dot.className = 'dot ok';
+          dot.className = s.auth_expired ? 'dot err' : 'dot ok';
           $('sidebarAcctName').textContent = name;
-          $('sidebarAcctSub').textContent = s.space ? `剩余 ${fmt(s.space.remain)}` : '已连接';
+          $('sidebarAcctSub').textContent = s.auth_expired ? '会话已过期 · 请重登' : (s.space ? `剩余 ${fmt(s.space.remain)}` : '已连接');
 
           $('accountSignedIn').style.display = 'flex';
           $('loginBox').style.display = 'none';
+          $('acctStatusDot').className = s.auth_expired ? 'dot err' : 'dot ok';
           $('acctDisplayName').textContent = name;
           $('accountActions').innerHTML = '<button class="btn btn-ghost" id="logoutBtn">退出登录</button>';
           $('logoutBtn').onclick = () => askConfirm('退出 115 账号', '退出会同时卸载所有挂载点并清空本地会话缓存，确定继续？', '退出登录', async () => {
@@ -2396,7 +2429,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: editId || undefined,
-            name: $('mName').value.trim() || '115 网盘',
+            name: $('mName').value.trim() || 'YM-DRIVE',
             root_cid: $('mCid').value.trim() || '0',
             mount_point: $('mPath').value.trim(),
             read_only: $('mRO').checked,

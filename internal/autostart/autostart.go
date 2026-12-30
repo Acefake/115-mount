@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 )
 
-const appName = "115-mount"
+const appName = "YM-DRIVE"
 
 // IsEnabled 检查当前系统是否已启用开机自启。
 func IsEnabled() bool {

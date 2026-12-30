@@ -47,20 +47,20 @@ func (a *App) onReady() {
 	} else {
 		systray.SetIcon(iconPNG)
 	}
-	systray.SetTooltip(fmt.Sprintf("115-mount v%s", a.Version))
+	systray.SetTooltip(fmt.Sprintf("YM-DRIVE v%s", a.Version))
 
-	mOpen := systray.AddMenuItem("打开管理面板", "在浏览器中打开 115-mount 管理页")
+	mOpen := systray.AddMenuItem("打开管理面板", "在浏览器中打开 YM-DRIVE 管理页")
 	systray.AddSeparator()
 
-	mMount := systray.AddMenuItem("挂载到本地", "将 115 网盘挂载到本地路径")
-	mUnmount := systray.AddMenuItem("卸载挂载", "卸载当前 115 本地挂载点")
+	mMount := systray.AddMenuItem("挂载到本地", "将 YM-DRIVE 挂载到本地路径")
+	mUnmount := systray.AddMenuItem("卸载挂载", "卸载当前 YM-DRIVE 本地挂载点")
 	systray.AddSeparator()
 
-	mAutoStart := systray.AddMenuItemCheckbox("开机自启", "系统登录后自动启动 115-mount", autostart.IsEnabled())
+	mAutoStart := systray.AddMenuItemCheckbox("开机自启", "系统登录后自动启动 YM-DRIVE", autostart.IsEnabled())
 	mUpdate := systray.AddMenuItem(fmt.Sprintf("检查更新 (v%s)", a.Version), "检查 GitHub Releases 新版本")
 	systray.AddSeparator()
 
-	mQuit := systray.AddMenuItem("退出 115-mount", "卸载挂载点并退出程序")
+	mQuit := systray.AddMenuItem("退出 YM-DRIVE", "卸载挂载点并退出程序")
 
 	refreshMountItems := func() {
 		st := a.Mounter.Status()

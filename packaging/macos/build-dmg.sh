@@ -9,11 +9,11 @@ OUT_DMG="${4:?missing output dmg path}"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-APP_DIR="$WORK_DIR/115-mount.app"
+APP_DIR="$WORK_DIR/YM-DRIVE.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/115-mount"
-chmod +x "$APP_DIR/Contents/MacOS/115-mount"
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/YM-DRIVE"
+chmod +x "$APP_DIR/Contents/MacOS/YM-DRIVE"
 
 # 生成 macOS .icns 图标
 ICONSET="$WORK_DIR/AppIcon.iconset"
@@ -35,15 +35,17 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleExecutable</key>
-  <string>115-mount</string>
+  <string>YM-DRIVE</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>com.acefake.115mount</string>
+  <string>com.acefake.ymdrive</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>115-mount</string>
+  <string>YM-DRIVE</string>
+  <key>CFBundleDisplayName</key>
+  <string>YM-DRIVE</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -69,5 +71,5 @@ cp -R "$APP_DIR" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 
 mkdir -p "$(dirname "$OUT_DMG")"
-hdiutil create -volname "115-mount ${VERSION} (${ARCH})" -srcfolder "$STAGING" -ov -format UDZO "$OUT_DMG"
+hdiutil create -volname "YM-DRIVE ${VERSION} (${ARCH})" -srcfolder "$STAGING" -ov -format UDZO "$OUT_DMG"
 echo "Created $OUT_DMG"

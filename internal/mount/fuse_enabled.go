@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path"
 	"runtime"
@@ -35,7 +36,7 @@ func (m *Manager) MountSpec(spec Spec) error {
 		spec.ID = "default"
 	}
 	if spec.Name == "" {
-		spec.Name = "115"
+		spec.Name = "YM-DRIVE"
 	}
 	if spec.RootCID == "" {
 		spec.RootCID = "0"
@@ -48,17 +49,32 @@ func (m *Manager) MountSpec(spec Spec) error {
 	}
 
 	m.mu.Lock()
-	if rec, ok := m.records[spec.ID]; ok && rec.mounted {
+	if rec, ok := m.records[spec.ID]; ok && (rec.mounted || rec.mounting) {
 		m.mu.Unlock()
-		return fmt.Errorf("挂载点 %s 已挂载在 %s", spec.ID, rec.spec.MountPoint)
+		return fmt.Errorf("挂载点 %s 已挂载或正在挂载中 (%s)", spec.ID, rec.spec.MountPoint)
 	}
-	rec := &mountRecord{spec: spec}
+	for otherID, other := range m.records {
+		if otherID != spec.ID && (other.mounted || other.mounting) && strings.EqualFold(other.spec.MountPoint, spec.MountPoint) {
+			m.mu.Unlock()
+			return fmt.Errorf("挂载路径 %s 已被挂载点 %s 占用", spec.MountPoint, other.spec.Name)
+		}
+	}
+	rec := &mountRecord{spec: spec, mounting: true}
 	m.records[spec.ID] = rec
 	m.lastErr = ""
 	m.mu.Unlock()
 
+	clearMounting := func() {
+		m.mu.Lock()
+		if cur, ok := m.records[spec.ID]; ok && cur == rec {
+			cur.mounting = false
+		}
+		m.mu.Unlock()
+	}
+
 	if runtime.GOOS != "windows" {
 		if err := os.MkdirAll(spec.MountPoint, 0o755); err != nil {
+			clearMounting()
 			m.recordErr(spec.ID, err.Error())
 			return err
 		}
@@ -131,13 +147,14 @@ func (m *Manager) MountSpec(spec Spec) error {
 		ok := host.Mount(spec.MountPoint, opts)
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if r, exists := m.records[spec.ID]; exists {
+		if r, exists := m.records[spec.ID]; exists && r == rec {
 			if !ok {
 				r.lastErr = mountExitHint(drv, spec.MountPoint)
 				m.lastErr = r.lastErr
 			}
 			r.mounted = false
 			r.active = nil
+			r.backend = ""
 		}
 	}()
 
@@ -146,6 +163,35 @@ func (m *Manager) MountSpec(spec Spec) error {
 		m.mu.Lock()
 		errMsg := rec.lastErr
 		m.mu.Unlock()
+		// Windows 上若 WinFsp 被安全软件/企业防泄密拦截无法启动，自动无缝回退到系统内置免驱动 WebDAV 盘符映射。
+		if runtime.GOOS == "windows" {
+			if fb, fbErr := tryMountWebDAVFallback(m, spec); fbErr == nil {
+				log.Printf("[mount] WinFsp 启动受阻，已自动切换 Windows 免驱动 WebDAV 挂载 %s", spec.MountPoint)
+				m.mu.Lock()
+				if cur, ok := m.records[spec.ID]; ok && cur == rec {
+					rec.mounting = false
+					rec.mounted = true
+					rec.backend = "webdav-win"
+					rec.lastErr = ""
+					rec.active = fb
+					m.lastErr = ""
+					m.mu.Unlock()
+					return nil
+				}
+				m.mu.Unlock()
+				_ = fb.Unmount()
+				return errors.New("挂载状态已变更，已自动取消回退挂载")
+			} else {
+				log.Printf("[mount] Windows 免驱动 WebDAV 回退也失败 (%s): %v", spec.MountPoint, fbErr)
+				if errMsg != "" {
+					errMsg = fmt.Sprintf("%s；免驱动回退亦失败：%v", errMsg, fbErr)
+				} else {
+					errMsg = fbErr.Error()
+				}
+				m.recordErr(spec.ID, errMsg)
+			}
+		}
+		clearMounting()
 		if errMsg == "" {
 			errMsg = "挂载立即退出，请确认挂载点未被占用且已安装对应驱动"
 		}
@@ -154,8 +200,25 @@ func (m *Manager) MountSpec(spec Spec) error {
 	}
 
 	m.mu.Lock()
-	rec.mounted = true
-	rec.active = &cgofuseActive{host: host, done: done}
+	select {
+	case <-done:
+		errMsg := rec.lastErr
+		if cur, ok := m.records[spec.ID]; ok && cur == rec {
+			cur.mounting = false
+		}
+		m.mu.Unlock()
+		if errMsg == "" {
+			errMsg = "挂载立即退出，请确认挂载点未被占用且已安装对应驱动"
+		}
+		return errors.New(errMsg)
+	default:
+	}
+	if cur, ok := m.records[spec.ID]; ok && cur == rec {
+		rec.mounting = false
+		rec.mounted = true
+		rec.backend = "fuse"
+		rec.active = &cgofuseActive{host: host, done: done}
+	}
 	m.mu.Unlock()
 	return nil
 }
@@ -184,24 +247,43 @@ func (m *Manager) UnmountID(id string) error {
 	}
 	active := rec.active
 	m.mu.Unlock()
-	return active.Unmount()
+	err := active.Unmount()
+	m.mu.Lock()
+	if cur, exists := m.records[id]; exists && cur.active == active {
+		cur.mounted = false
+		cur.active = nil
+		cur.backend = ""
+	}
+	m.mu.Unlock()
+	return err
 }
 
 // UnmountAll 卸载全部活跃挂载点。
 func (m *Manager) UnmountAll() error {
+	type target struct {
+		id     string
+		active activeMount
+	}
 	m.mu.Lock()
-	var actives []activeMount
-	for _, r := range m.records {
+	var targets []target
+	for id, r := range m.records {
 		if r.mounted && r.active != nil {
-			actives = append(actives, r.active)
+			targets = append(targets, target{id: id, active: r.active})
 		}
 	}
 	m.mu.Unlock()
 	var firstErr error
-	for _, a := range actives {
-		if err := a.Unmount(); err != nil && firstErr == nil {
+	for _, t := range targets {
+		if err := t.active.Unmount(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		m.mu.Lock()
+		if cur, exists := m.records[t.id]; exists && cur.active == t.active {
+			cur.mounted = false
+			cur.active = nil
+			cur.backend = ""
+		}
+		m.mu.Unlock()
 	}
 	return firstErr
 }

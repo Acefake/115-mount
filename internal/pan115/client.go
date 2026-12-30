@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	WebAPIOrigin = "https://webapi.115.com"
-	DefaultUA    = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-	DefaultRef   = "https://115.com/"
-	dirPageSize  = 200
-	dirMaxPages  = 500
+	WebAPIOrigin       = "https://webapi.115.com"
+	NatsortFilesOrigin = "https://aps.115.com"
+	DefaultUA          = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+	DefaultRef         = "https://115.com/"
+	dirPageSize        = 200
+	dirMaxPages        = 500
 )
 
 // ErrAuthRequired 表示会话缺失或已过期，需要重新登录。
@@ -62,14 +63,17 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("115 接口错误: %s", e.Message)
 }
 
-// Client 封装 115 webapi.115.com 请求，内置优先级调度与风控指数退避。
+// Client 封装 115 webapi.115.com 请求，内置优先级调度、WAF 405 自动切换与风控指数退避。
 type Client struct {
-	httpClient *http.Client
-	baseURL    string
-	mu         sync.RWMutex
-	cookie     string
-	secrets    []string
-	userAgent  string
+	httpClient     *http.Client
+	baseURL        string
+	listFallback   string
+	preferFallback bool
+	mu             sync.RWMutex
+	cookie         string
+	secrets        []string
+	userAgent      string
+	authExpired    bool
 
 	rateMu       sync.Mutex
 	minGap       time.Duration
@@ -82,20 +86,31 @@ type Client struct {
 // NewClient 创建一个 115 客户端。
 func NewClient(cookie string, minGap time.Duration) *Client {
 	c := &Client{
-		httpClient: &http.Client{Timeout: 25 * time.Second},
-		baseURL:    WebAPIOrigin,
-		userAgent:  DefaultUA,
-		minGap:     minGap,
+		httpClient:   &http.Client{Timeout: 25 * time.Second},
+		baseURL:      WebAPIOrigin,
+		listFallback: NatsortFilesOrigin,
+		userAgent:    DefaultUA,
+		minGap:       minGap,
 	}
 	c.SetCookie(cookie)
 	return c
 }
 
-// SetBaseURL 用于测试时替换 API 地址。
+// SetBaseURL 用于测试时替换 API 地址（同时重置目录接口备用地址）。
 func (c *Client) SetBaseURL(u string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.baseURL = strings.TrimRight(u, "/")
+	c.listFallback = ""
+	c.preferFallback = false
+}
+
+// SetListFallbackURL 用于测试时替换目录接口 WAF 405 备用地址。
+func (c *Client) SetListFallbackURL(u string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listFallback = strings.TrimRight(u, "/")
+	c.preferFallback = false
 }
 
 // SetCookie 热更新登录 Cookie。
@@ -103,6 +118,7 @@ func (c *Client) SetCookie(cookie string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cookie = strings.TrimSpace(cookie)
+	c.authExpired = false
 	var secrets []string
 	for _, pair := range strings.Split(c.cookie, ";") {
 		idx := strings.IndexByte(pair, '=')
@@ -115,6 +131,21 @@ func (c *Client) SetCookie(cookie string) {
 		}
 	}
 	c.secrets = secrets
+}
+
+// AuthExpired 返回最近一次 115 接口调用是否确认当前 Cookie 已过期/被踢出。
+func (c *Client) AuthExpired() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.authExpired
+}
+
+func (c *Client) setAuthExpiredForCookie(cookie string, expired bool) {
+	c.mu.Lock()
+	if c.cookie == cookie && cookie != "" {
+		c.authExpired = expired
+	}
+	c.mu.Unlock()
 }
 
 // HasCookie 返回当前是否已配置 Cookie。
@@ -247,10 +278,24 @@ func (c *Client) recordRateLimit(reason string) {
 	c.lastReason = reason
 }
 
+type httpStatusError struct {
+	StatusCode int
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("115 返回 HTTP %d", e.StatusCode)
+}
+
 func (c *Client) doRequest(ctx context.Context, method, path string, form url.Values) (map[string]any, error) {
 	c.mu.RLock()
-	cookie := c.cookie
 	base := c.baseURL
+	c.mu.RUnlock()
+	return c.doRequestURL(ctx, method, base+path, form)
+}
+
+func (c *Client) doRequestURL(ctx context.Context, method, fullURL string, form url.Values) (map[string]any, error) {
+	c.mu.RLock()
+	cookie := c.cookie
 	ua := c.userAgent
 	secrets := c.secrets
 	c.mu.RUnlock()
@@ -266,7 +311,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, form url.Va
 	if form != nil {
 		bodyReader = strings.NewReader(form.Encode())
 	}
-	req, err := http.NewRequestWithContext(ctx, method, base+path, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -292,11 +337,15 @@ func (c *Client) doRequest(ctx context.Context, method, path string, form url.Va
 		c.recordRateLimit("HTTP 429 请求过于频繁")
 		return nil, ErrRateLimited
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.setAuthExpiredForCookie(cookie, true)
+		return nil, ErrAuthRequired
+	}
+	if resp.StatusCode == http.StatusForbidden {
 		return nil, ErrAuthRequired
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("115 返回 HTTP %d", resp.StatusCode)
+		return nil, &httpStatusError{StatusCode: resp.StatusCode}
 	}
 
 	var raw map[string]any
@@ -305,6 +354,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, form url.Va
 	}
 	if isTruthyState(raw["state"]) {
 		c.recordSuccess()
+		c.setAuthExpiredForCookie(cookie, false)
 		return raw, nil
 	}
 
@@ -315,10 +365,12 @@ func (c *Client) doRequest(ctx context.Context, method, path string, form url.Va
 	if errno == 0 {
 		errno = toInt(raw["code"])
 	}
-	if errno == 99 || errno == 990001 || errno == 401 {
+	msg := firstNonEmpty(asString(raw["error"]), asString(raw["msg"]), asString(raw["message"]), "请求失败")
+	if errno == 99 || errno == 990001 || errno == 401 ||
+		strings.Contains(msg, "请先登录") || strings.Contains(msg, "重新登录") || strings.Contains(msg, "登录超时") {
+		c.setAuthExpiredForCookie(cookie, true)
 		return nil, ErrAuthRequired
 	}
-	msg := firstNonEmpty(asString(raw["error"]), asString(raw["msg"]), asString(raw["message"]), "请求失败")
 	if errno == 911 || strings.Contains(msg, "验证") || strings.Contains(msg, "频繁") {
 		c.recordRateLimit(fmt.Sprintf("115 风控/限频 (%d): %s", errno, msg))
 		return nil, ErrRateLimited
@@ -340,7 +392,60 @@ func (c *Client) postForm(ctx context.Context, path string, form url.Values) (ma
 	return c.doRequest(ctx, http.MethodPost, path, form)
 }
 
-// ListDir 完整列出文件夹 cid 下的所有条目（自动分页）。
+func (c *Client) listDirPage(ctx context.Context, q url.Values) (map[string]any, error) {
+	c.mu.RLock()
+	fallback := c.listFallback
+	prefer := c.preferFallback
+	c.mu.RUnlock()
+
+	encoded := q.Encode()
+	triedFallback := false
+	if prefer && fallback != "" {
+		triedFallback = true
+		res, err := c.doRequestURL(ctx, http.MethodGet, fallback+"/natsort/files.php?"+encoded, nil)
+		if err == nil || errors.Is(err, ErrAuthRequired) || errors.Is(err, ErrRateLimited) {
+			return res, err
+		}
+		// 备用节点自身遇到 405 / 5xx / 网络异常时，自动尝试切回主节点。
+		c.mu.Lock()
+		c.preferFallback = false
+		c.mu.Unlock()
+	}
+
+	res, err := c.getJSON(ctx, "/files?"+encoded)
+	if err == nil {
+		return res, nil
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusMethodNotAllowed {
+		if fallback != "" && !triedFallback {
+			fbRes, fbErr := c.doRequestURL(ctx, http.MethodGet, fallback+"/natsort/files.php?"+encoded, nil)
+			if fbErr == nil {
+				c.mu.Lock()
+				c.preferFallback = true
+				c.mu.Unlock()
+				return fbRes, nil
+			}
+			if errors.Is(fbErr, ErrAuthRequired) {
+				c.mu.Lock()
+				c.preferFallback = true
+				c.mu.Unlock()
+				return nil, fbErr
+			}
+			var fbStatus *httpStatusError
+			if errors.As(fbErr, &fbStatus) && fbStatus.StatusCode == http.StatusMethodNotAllowed {
+				c.recordRateLimit("HTTP 405 触发 115 安全拦截")
+				return nil, ErrRateLimited
+			}
+			return nil, fbErr
+		}
+		c.recordRateLimit("HTTP 405 触发 115 安全拦截")
+		return nil, ErrRateLimited
+	}
+	return nil, err
+}
+
+// ListDir 完整列出文件夹 cid 下的所有条目（自动分页，遇到 webapi 405 WAF 自动切换至 aps.115.com/natsort/files.php）。
 func (c *Client) ListDir(ctx context.Context, cid string) ([]Entry, error) {
 	if cid == "" {
 		cid = "0"
@@ -349,16 +454,19 @@ func (c *Client) ListDir(ctx context.Context, cid string) ([]Entry, error) {
 	offset := 0
 	for page := 0; page < dirMaxPages; page++ {
 		q := url.Values{
-			"aid":      {"1"},
-			"cid":      {cid},
-			"show_dir": {"1"},
-			"o":        {"user_ptime"},
-			"asc":      {"0"},
-			"offset":   {strconv.Itoa(offset)},
-			"limit":    {strconv.Itoa(dirPageSize)},
-			"format":   {"json"},
+			"aid":              {"1"},
+			"cid":              {cid},
+			"show_dir":         {"1"},
+			"o":                {"user_ptime"},
+			"asc":              {"0"},
+			"offset":           {strconv.Itoa(offset)},
+			"limit":            {strconv.Itoa(dirPageSize)},
+			"snap":             {"0"},
+			"record_open_time": {"1"},
+			"fc_mix":           {"0"},
+			"format":           {"json"},
 		}
-		res, err := c.getJSON(ctx, "/files?"+q.Encode())
+		res, err := c.listDirPage(ctx, q)
 		if err != nil {
 			return nil, err
 		}

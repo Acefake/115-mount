@@ -26,6 +26,7 @@ type EntryStatus struct {
 	MountPoint string `json:"mount_point"`
 	ReadOnly   bool   `json:"read_only"`
 	Mounted    bool   `json:"mounted"`
+	Backend    string `json:"backend,omitempty"` // fuse | webdav-win
 	LastError  string `json:"last_error,omitempty"`
 }
 
@@ -51,10 +52,12 @@ type activeMount interface {
 }
 
 type mountRecord struct {
-	spec    Spec
-	mounted bool
-	lastErr string
-	active  activeMount
+	spec     Spec
+	mounting bool
+	mounted  bool
+	backend  string
+	lastErr  string
+	active   activeMount
 }
 
 // Manager 支持并发管理多个本地文件系统挂载点。
@@ -92,6 +95,7 @@ func (m *Manager) Status() Status {
 			MountPoint: r.spec.MountPoint,
 			ReadOnly:   r.spec.ReadOnly,
 			Mounted:    r.mounted,
+			Backend:    r.backend,
 			LastError:  r.lastErr,
 		})
 		if r.mounted {
@@ -119,7 +123,7 @@ func (m *Manager) Status() Status {
 func (m *Manager) Mount(mountPoint string) error {
 	return m.MountSpec(Spec{
 		ID:         "default",
-		Name:       "115 网盘",
+		Name:       "YM-DRIVE",
 		RootCID:    m.fs.RootCID(),
 		MountPoint: mountPoint,
 		ReadOnly:   m.fs.ReadOnly(),

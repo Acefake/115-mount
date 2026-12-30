@@ -300,8 +300,8 @@ func normalize(cfg *Config) {
 				}
 			}
 			usedID[m.ID] = true
-			if strings.TrimSpace(m.Name) == "" {
-				m.Name = "115 网盘"
+			if strings.TrimSpace(m.Name) == "" || strings.TrimSpace(m.Name) == "115 网盘" {
+				m.Name = "YM-DRIVE"
 			}
 			if strings.TrimSpace(m.RootCID) == "" {
 				m.RootCID = "0"
@@ -314,7 +314,7 @@ func normalize(cfg *Config) {
 	if len(cfg.Mounts) == 0 && cfg.MountPoint != "" {
 		cfg.Mounts = []MountConfig{{
 			ID:         "default",
-			Name:       "115 网盘",
+			Name:       "YM-DRIVE",
 			RootCID:    cfg.RootCID,
 			MountPoint: cfg.MountPoint,
 			ReadOnly:   cfg.ReadOnly,

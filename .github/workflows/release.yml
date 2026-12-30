@@ -84,10 +84,12 @@ jobs:
         run: |
           mkdir -p dist
           chmod +x packaging/macos/build-dmg.sh
-          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o dist/115-mount-darwin-arm64 ./cmd/115-mount
-          ./packaging/macos/build-dmg.sh dist/115-mount-darwin-arm64 "${VER}" arm64 "dist/115-mount-${VER}-darwin-arm64.dmg"
-          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o dist/115-mount-darwin-amd64 ./cmd/115-mount
-          ./packaging/macos/build-dmg.sh dist/115-mount-darwin-amd64 "${VER}" amd64 "dist/115-mount-${VER}-darwin-amd64.dmg"
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o dist/YM-DRIVE-darwin-arm64 ./cmd/115-mount
+          cp dist/YM-DRIVE-darwin-arm64 dist/115-mount-darwin-arm64
+          ./packaging/macos/build-dmg.sh dist/YM-DRIVE-darwin-arm64 "${VER}" arm64 "dist/YM-DRIVE-${VER}-darwin-arm64.dmg"
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o dist/YM-DRIVE-darwin-amd64 ./cmd/115-mount
+          cp dist/YM-DRIVE-darwin-amd64 dist/115-mount-darwin-amd64
+          ./packaging/macos/build-dmg.sh dist/YM-DRIVE-darwin-amd64 "${VER}" amd64 "dist/YM-DRIVE-${VER}-darwin-amd64.dmg"
       - name: Build Windows & NSIS installer
         if: matrix.goos == 'windows'
         shell: pwsh
@@ -98,10 +100,11 @@ jobs:
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
           $env:CGO_ENABLED = "0"
-          go build -trimpath -ldflags="-s -w -H=windowsgui -X main.version=$env:VER" -o dist\115-mount-windows-amd64.exe .\cmd\115-mount
+          go build -trimpath -ldflags="-s -w -H=windowsgui -X main.version=$env:VER" -o dist\YM-DRIVE-windows-amd64.exe .\cmd\115-mount
+          Copy-Item dist\YM-DRIVE-windows-amd64.exe dist\115-mount-windows-amd64.exe
           $nsis = "C:\Program Files (x86)\NSIS\makensis.exe"
           if (-not (Test-Path $nsis)) { choco install nsis -y }
-          & $nsis /INPUTCHARSET UTF8 /DVERSION="$env:VER" /DBINARY_PATH="..\..\dist\115-mount-windows-amd64.exe" /DOUT_FILE="..\..\dist\115-mount-$env:VER-windows-amd64-setup.exe" packaging\windows\installer.nsi
+          & $nsis /INPUTCHARSET UTF8 /DVERSION="$env:VER" /DBINARY_PATH="..\..\dist\YM-DRIVE-windows-amd64.exe" /DOUT_FILE="..\..\dist\YM-DRIVE-$env:VER-windows-amd64-setup.exe" packaging\windows\installer.nsi
       - name: Build Linux
         if: matrix.goos == 'linux'
         env:
@@ -111,7 +114,8 @@ jobs:
           VER: ${{ needs.prepare.outputs.version }}
         run: |
           mkdir -p dist
-          go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "dist/115-mount-linux-${{ matrix.goarch }}" ./cmd/115-mount
+          go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "dist/YM-DRIVE-linux-${{ matrix.goarch }}" ./cmd/115-mount
+          cp "dist/YM-DRIVE-linux-${{ matrix.goarch }}" "dist/115-mount-linux-${{ matrix.goarch }}"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.name }}
@@ -145,6 +149,6 @@ jobs:
           TAG="${{ needs.prepare.outputs.tag }}"
           gh release create "$TAG" release-assets/* \
             --repo "${{ github.repository }}" \
-            --title "115-mount ${TAG}" \
+            --title "YM-DRIVE ${TAG}" \
             --generate-notes \
             --latest
