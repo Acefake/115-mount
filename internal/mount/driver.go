@@ -19,11 +19,15 @@ type DriverInfo struct {
 func DetectDriver() DriverInfo {
 	switch runtime.GOOS {
 	case "darwin":
-		if exists("/usr/local/lib/libfuse.2.dylib") || exists("/usr/local/lib/libosxfuse.2.dylib") || exists("/Library/Filesystems/macfuse.fs") {
+		// 检测顺序与 cgofuse 的 dlopen 顺序保持一致：优先实际 dylib，避免残留 macfuse.fs 目录误判。
+		if exists("/usr/local/lib/libfuse.2.dylib") || exists("/usr/local/lib/libosxfuse.2.dylib") {
 			return DriverInfo{Platform: "darwin", Installed: true, Name: "macFUSE", Hint: "macFUSE 已就绪"}
 		}
 		if exists("/usr/local/lib/libfuse-t.dylib") {
 			return DriverInfo{Platform: "darwin", Installed: true, Name: "FUSE-T", Hint: "FUSE-T 已就绪"}
+		}
+		if exists("/Library/Filesystems/macfuse.fs") {
+			return DriverInfo{Platform: "darwin", Installed: true, Name: "macFUSE", Hint: "macFUSE 已就绪"}
 		}
 		return DriverInfo{
 			Platform:   "darwin",

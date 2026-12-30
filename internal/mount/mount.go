@@ -134,3 +134,62 @@ func (m *Manager) Mount(mountPoint string) error {
 func (m *Manager) Unmount() error {
 	return m.UnmountAll()
 }
+
+// buildFuseMountOpts 根据平台与驱动生成 FUSE 挂载参数。
+// macOS FUSE-T 启用 nobrowse 隐藏 Finder「位置」下多余的 fuse-t 网络服务器层级，
+// 并关闭 namedattr 减少 macOS 自动生成的 ._ AppleDouble 冗余文件。
+func buildFuseMountOpts(goos, drvName string, spec Spec) []string {
+	opts := []string{"-o", "volname=" + spec.Name}
+	if spec.ReadOnly {
+		opts = append(opts, "-o", "ro")
+	}
+	attrTimeout := "60"
+	entryTimeout := "60"
+	negTimeout := "15"
+	winTimeout := "60000"
+	if !spec.ReadOnly {
+		attrTimeout = "1"
+		entryTimeout = "1"
+		negTimeout = "1"
+		winTimeout = "1000"
+	}
+	switch goos {
+	case "darwin":
+		if drvName == "FUSE-T" {
+			opts = append(opts,
+				"-o", "nobrowse",
+				"-o", "nonamedattr",
+				"-o", "attr_timeout="+attrTimeout,
+				"-o", "entry_timeout="+entryTimeout,
+				"-o", "negative_timeout="+negTimeout,
+			)
+		} else {
+			opts = append(opts,
+				"-o", "local",
+				"-o", "noappledouble",
+				"-o", "noapplexattr",
+				"-o", "attr_timeout="+attrTimeout,
+				"-o", "entry_timeout="+entryTimeout,
+				"-o", "negative_timeout="+negTimeout,
+			)
+		}
+	case "windows":
+		opts = append(opts,
+			"-o", "uid=-1,gid=-1",
+			"-o", "FileInfoTimeout="+winTimeout,
+			"-o", "DirInfoTimeout="+winTimeout,
+			"-o", "VolumeInfoTimeout="+winTimeout,
+			"-o", "ThreadCount=16",
+		)
+	case "linux":
+		opts = append(opts,
+			"-o", "default_permissions",
+			"-o", "kernel_cache",
+			"-o", "attr_timeout="+attrTimeout,
+			"-o", "entry_timeout="+entryTimeout,
+			"-o", "negative_timeout="+negTimeout,
+			"-o", "max_readahead=16777216",
+		)
+	}
+	return opts
+}

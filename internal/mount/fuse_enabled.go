@@ -46,7 +46,7 @@ func tryMountWindowsFallback(m *Manager, spec Spec) (activeMount, string, error)
 func (m *Manager) MountSpec(spec Spec) error {
 	spec.MountPoint = NormalizeMountPoint(spec.MountPoint)
 	if spec.MountPoint == "" {
-		return errors.New("请先填写挂载路径（macOS 如 ~/115，Windows 如 X:）")
+		return errors.New("请先填写挂载路径（macOS 如 ~/YM-DRIVE，Windows 如 X:）")
 	}
 	if spec.ID == "" {
 		spec.ID = "default"
@@ -117,12 +117,15 @@ func (m *Manager) MountSpec(spec Spec) error {
 		return fmt.Errorf("%w: %s", ErrDriverMissing, msg)
 	}
 
+	var preMountDev uint64
+	var hasPreMountDev bool
 	if runtime.GOOS != "windows" {
 		if err := os.MkdirAll(spec.MountPoint, 0o755); err != nil {
 			clearMounting()
 			m.recordErr(spec.ID, err.Error())
 			return err
 		}
+		preMountDev, hasPreMountDev = mountPointDev(spec.MountPoint)
 	}
 
 	view := m.fs.CloneForMount(spec.RootCID, spec.ReadOnly)
@@ -130,60 +133,42 @@ func (m *Manager) MountSpec(spec Spec) error {
 	host := fuse.NewFileSystemHost(ffs)
 	host.SetCapReaddirPlus(true)
 
-	opts := []string{"-o", "volname=" + spec.Name}
-	if spec.ReadOnly {
-		opts = append(opts, "-o", "ro")
-	}
-	attrTimeout := "60"
-	entryTimeout := "60"
-	negTimeout := "15"
-	winTimeout := "60000"
-	if !spec.ReadOnly {
-		attrTimeout = "1"
-		entryTimeout = "1"
-		negTimeout = "1"
-		winTimeout = "1000"
-	}
-	switch runtime.GOOS {
-	case "darwin":
-		if drv.Name == "FUSE-T" {
-			opts = append(opts,
-				"-o", "attr_timeout="+attrTimeout,
-				"-o", "entry_timeout="+entryTimeout,
-				"-o", "negative_timeout="+negTimeout,
-			)
-		} else {
-			opts = append(opts,
-				"-o", "local",
-				"-o", "noappledouble",
-				"-o", "noapplexattr",
-				"-o", "attr_timeout="+attrTimeout,
-				"-o", "entry_timeout="+entryTimeout,
-				"-o", "negative_timeout="+negTimeout,
-			)
+	opts := buildFuseMountOpts(runtime.GOOS, drv.Name, spec)
+
+	// 串行化侧栏固定与卸载清理：保证清理在 Unmount() 返回前完成，且不会误删后续重挂的同名侧栏项。
+	var sidebarMu sync.Mutex
+	var pinnedPath string
+	var sidebarClosed bool
+	pinSidebar := func() {
+		if runtime.GOOS != "darwin" || drv.Name != "FUSE-T" {
+			return
 		}
-	case "windows":
-		opts = append(opts,
-			"-o", "uid=-1,gid=-1",
-			"-o", "FileInfoTimeout="+winTimeout,
-			"-o", "DirInfoTimeout="+winTimeout,
-			"-o", "VolumeInfoTimeout="+winTimeout,
-			"-o", "ThreadCount=16",
-		)
-	case "linux":
-		opts = append(opts,
-			"-o", "default_permissions",
-			"-o", "kernel_cache",
-			"-o", "attr_timeout="+attrTimeout,
-			"-o", "entry_timeout="+entryTimeout,
-			"-o", "negative_timeout="+negTimeout,
-			"-o", "max_readahead=16777216",
-		)
+		sidebarMu.Lock()
+		defer sidebarMu.Unlock()
+		if sidebarClosed {
+			return
+		}
+		if p, added := pinFinderSidebarFavorite(spec.MountPoint, spec.Name); added {
+			pinnedPath = p
+		}
+	}
+	cleanupSidebar := func() {
+		sidebarMu.Lock()
+		defer sidebarMu.Unlock()
+		if sidebarClosed {
+			return
+		}
+		sidebarClosed = true
+		if pinnedPath != "" {
+			unpinFinderSidebarFavorite(pinnedPath)
+			pinnedPath = ""
+		}
 	}
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer cleanupSidebar()
 		defer func() {
 			if r := recover(); r != nil {
 				m.recordErr(spec.ID, fmt.Sprintf("挂载驱动异常: %v", r))
@@ -203,8 +188,8 @@ func (m *Manager) MountSpec(spec Spec) error {
 		}
 	}()
 
-	// 最多等待 2s，结合盘符/目录就绪探测快速确认挂载状态。
-	readyDeadline := time.NewTimer(2 * time.Second)
+	// 最多等待 3s（macOS FUSE-T 启本地 NFS 服务通常需 0.5-1.5s），通过盘符存在或设备号变化确认已真正挂上。
+	readyDeadline := time.NewTimer(3 * time.Second)
 	defer readyDeadline.Stop()
 	probeTicker := time.NewTicker(80 * time.Millisecond)
 	defer probeTicker.Stop()
@@ -223,11 +208,21 @@ waitLoop:
 			if time.Now().Before(minWait) {
 				continue
 			}
-			probePath := spec.MountPoint
-			if runtime.GOOS == "windows" && len(probePath) == 2 && probePath[1] == ':' {
-				probePath += `\`
+			if runtime.GOOS == "windows" {
+				probePath := spec.MountPoint
+				if len(probePath) == 2 && probePath[1] == ':' {
+					probePath += `\`
+				}
+				if _, err := os.Stat(probePath); err == nil {
+					break waitLoop
+				}
+				continue
 			}
-			if _, err := os.Stat(probePath); err == nil {
+			if hasPreMountDev {
+				if curDev, ok := mountPointDev(spec.MountPoint); ok && curDev != preMountDev {
+					break waitLoop
+				}
+			} else if _, err := os.Stat(spec.MountPoint); err == nil {
 				break waitLoop
 			}
 		}
@@ -240,13 +235,18 @@ waitLoop:
 			exitedEarly = true
 			m.mu.Unlock()
 		default:
+			committed := false
 			if cur, ok := m.records[spec.ID]; ok && cur == rec {
 				rec.mounting = false
 				rec.mounted = true
 				rec.backend = "fuse"
-				rec.active = &cgofuseActive{host: host, done: done}
+				rec.active = &cgofuseActive{host: host, done: done, preUnmount: cleanupSidebar, postUnmount: cleanupSidebar}
+				committed = true
 			}
 			m.mu.Unlock()
+			if committed {
+				pinSidebar()
+			}
 			return nil
 		}
 	}
@@ -284,7 +284,7 @@ func mountExitHint(drv DriverInfo, mountPoint string) string {
 	case "windows":
 		return fmt.Sprintf("挂载 %s 失败（%s 已安装但驱动启动被拒绝或盘符不可用；请检查安全软件/火绒是否拦截了 WinFsp 驱动，或重启电脑后再试）", mountPoint, drv.Name)
 	case "darwin":
-		return fmt.Sprintf("挂载 %s 失败（%s 已安装但挂载立即退出；请确认目标目录存在且可写、或换用 ~/115 并检查“隐私与安全性 -> 文件与文件夹”权限）", mountPoint, drv.Name)
+		return fmt.Sprintf("挂载 %s 失败（%s 已安装但挂载立即退出；请确认目标目录存在且可写、或换用 ~/YM-DRIVE 并检查“隐私与安全性 -> 文件与文件夹”权限）", mountPoint, drv.Name)
 	default:
 		return fmt.Sprintf("挂载 %s 失败（%s 进程退出，请确认目录为空且具备 /dev/fuse 访问权限）", mountPoint, drv.Name)
 	}
@@ -351,17 +351,26 @@ func (m *Manager) recordErr(id, msg string) {
 }
 
 type cgofuseActive struct {
-	host *fuse.FileSystemHost
-	done chan struct{}
+	host        *fuse.FileSystemHost
+	done        chan struct{}
+	preUnmount  func()
+	postUnmount func()
 }
 
 func (c *cgofuseActive) Unmount() error {
+	// 先在卷仍在线时移除 Finder 侧栏收藏，避免卸载后 LSSharedFileList 无法解析书签路径。
+	if c.preUnmount != nil {
+		c.preUnmount()
+	}
 	if !c.host.Unmount() {
 		return errors.New("卸载失败，请确认没有程序正在占用挂载目录")
 	}
 	select {
 	case <-c.done:
 	case <-time.After(5 * time.Second):
+	}
+	if c.postUnmount != nil {
+		c.postUnmount()
 	}
 	return nil
 }

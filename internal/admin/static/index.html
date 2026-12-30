@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>YM-DRIVE</title>
+  <link rel="icon" type="image/png" href="/icon.png" />
   <style>
     :root {
       color-scheme: light dark;
@@ -143,27 +144,36 @@
     .brand {
       display: flex;
       align-items: center;
-      gap: 10px;
-      padding: 4px 10px;
-      min-height: 36px;
+      gap: 7px;
+      padding: 4px 8px;
+      min-height: 40px;
     }
     .brand-icon {
-      width: 22px;
-      height: 22px;
-      color: var(--text);
+      width: 26px;
+      height: 26px;
+      object-fit: contain;
+      flex: 0 0 auto;
+      filter: drop-shadow(0 2px 5px rgba(37, 99, 235, 0.24));
+    }
+    .brand-word {
+      height: 13.5px;
+      width: auto;
+      display: block;
       flex: 0 0 auto;
     }
-    .brand-name {
-      font-size: 15px;
-      font-weight: 680;
-      letter-spacing: -0.01em;
-      white-space: nowrap;
+    .brand-word-dark { display: none; }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) .brand-word-light { display: none; }
+      :root:not([data-theme="light"]) .brand-word-dark { display: block; }
     }
+    :root[data-theme="dark"] .brand-word-light { display: none; }
+    :root[data-theme="dark"] .brand-word-dark { display: block; }
     .brand-ver {
       margin-left: auto;
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--muted);
       font-variant-numeric: tabular-nums;
+      white-space: nowrap;
     }
 
     .nav {
@@ -1057,13 +1067,9 @@
   <div class="app">
     <aside class="sidebar scroll-hidden" aria-label="主导航">
       <div class="brand" translate="no">
-        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="4" width="18" height="7" rx="2" />
-          <rect x="3" y="13" width="18" height="7" rx="2" />
-          <line x1="7" y1="7.5" x2="7.01" y2="7.5" />
-          <line x1="7" y1="16.5" x2="7.01" y2="16.5" />
-        </svg>
-        <span class="brand-name">YM-DRIVE</span>
+        <img class="brand-icon" src="/icon.png" alt="" aria-hidden="true" width="26" height="26" />
+        <img class="brand-word brand-word-light" src="/word-light.svg" alt="YM-DRIVE" height="13.5" />
+        <img class="brand-word brand-word-dark" src="/word-dark.svg" alt="YM-DRIVE" height="13.5" />
         <span id="verTag" class="brand-ver"></span>
       </div>
 
@@ -1559,7 +1565,7 @@
       </div>
       <div class="field">
         <label class="field-label" for="mPath">本地挂载路径</label>
-        <input id="mPath" type="text" placeholder="Windows: X: / macOS: ~/115" />
+        <input id="mPath" type="text" placeholder="Windows: X: / macOS: ~/YM-DRIVE" />
       </div>
       <div class="dlg-toggles">
         <div class="setting-row">
@@ -2398,7 +2404,7 @@
       $('mEditId').value = '';
       $('mName').value = '';
       $('mCid').value = '0';
-      $('mPath').value = platformName === 'windows' ? 'X:' : '~/115';
+      $('mPath').value = platformName === 'windows' ? 'X:' : '~/YM-DRIVE';
       $('mRO').checked = true;
       $('mAuto').checked = false;
       $('mountDlgErr').textContent = '';

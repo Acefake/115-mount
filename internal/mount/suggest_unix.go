@@ -34,7 +34,7 @@ func IsMountPointOccupied(mp string) bool {
 	return err == nil && len(entries) > 0
 }
 
-// SuggestMountPoint 返回首个未被占用的默认挂载目录（macOS/Linux 优先使用用户主目录下 ~/115，免 sudo）。
+// SuggestMountPoint 返回首个未被占用的默认挂载目录（macOS/Linux 优先使用用户主目录下 ~/YM-DRIVE，免 sudo）。
 func SuggestMountPoint(used []string) (string, error) {
 	occupied := make(map[string]bool, len(used))
 	for _, u := range used {
@@ -42,11 +42,11 @@ func SuggestMountPoint(used []string) (string, error) {
 			occupied[filepath.Clean(s)] = true
 		}
 	}
-	base := "/mnt/115"
+	base := "/mnt/YM-DRIVE"
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		base = filepath.Join(home, "115")
+		base = filepath.Join(home, "YM-DRIVE")
 	} else if runtime.GOOS == "darwin" {
-		base = "/Volumes/115"
+		base = "/Volumes/YM-DRIVE"
 	}
 	candidates := make([]string, 0, 10)
 	candidates = append(candidates, base)

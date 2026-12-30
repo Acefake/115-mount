@@ -1,8 +1,12 @@
-# YM-DRIVE
+<p align="center">
+  <img src="packaging/assets/icon.png" width="128" alt="YM-DRIVE" />
+</p>
 
-轻量、独立、高性能的 **115 网盘跨平台挂载客户端**（对标迷你版 CloudDrive），支持 **macOS / Windows / Linux / Docker NAS**，内置系统托盘与自动更新。
+<h1 align="center">YM-DRIVE</h1>
 
-## 核心特性（v0.4.0）
+<p align="center">轻量、独立、高性能的 <strong>115 网盘跨平台挂载客户端</strong>（对标迷你版 CloudDrive），支持 <strong>macOS / Windows / Linux / Docker NAS</strong>，内置系统托盘与自动更新。</p>
+
+## 核心特性（v0.4.1）
 
 - **Windows 三层自动挂载（含免驱动本地 SMB 3.1.1 直连）**：管理面板与系统托盘一键挂载；优先检测并使用 WinFsp，若安全软件/DLP 拦截内核驱动，在 Windows 11 24H2+ 自动启用内置纯 Go **本地回环 SMB 3.1.1 服务端**（`net use /TCPPORT`，支持 10GB+ 大文件无上限直接打开与任意进度秒拖、AES-128-CMAC 签名认证、盘符直接显示 `YM-DRIVE (X:)`），旧版 Windows 自动回退免驱动 WebDAV 映射。
 - **本地盘符 / 目录挂载**：基于 `cgofuse` 支持 macOS（macFUSE / FUSE-T）、Windows（WinFsp，免 CGO）、Linux（libfuse），支持**多挂载点并发**与独立**只读防误删锁**。

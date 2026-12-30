@@ -122,3 +122,34 @@ func TestDriverInstaller_FailureCanRetry(t *testing.T) {
 		t.Fatalf("expected done after retry, got %+v", di.Status())
 	}
 }
+
+func TestBuildFuseMountOpts_DarwinFuseT(t *testing.T) {
+	hasOpt := func(opts []string, want string) bool {
+		for i := 0; i+1 < len(opts); i++ {
+			if opts[i] == "-o" && opts[i+1] == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	ftOpts := buildFuseMountOpts("darwin", "FUSE-T", Spec{Name: "YM-DRIVE", ReadOnly: false})
+	for _, want := range []string{"volname=YM-DRIVE", "nobrowse", "nonamedattr", "attr_timeout=1", "entry_timeout=1", "negative_timeout=1"} {
+		if !hasOpt(ftOpts, want) {
+			t.Fatalf("FUSE-T opts missing %q: %v", want, ftOpts)
+		}
+	}
+	if hasOpt(ftOpts, "local") || hasOpt(ftOpts, "ro") {
+		t.Fatalf("FUSE-T writable opts should not include local/ro: %v", ftOpts)
+	}
+
+	mfOpts := buildFuseMountOpts("darwin", "macFUSE", Spec{Name: "YM-DRIVE", ReadOnly: true})
+	for _, want := range []string{"volname=YM-DRIVE", "ro", "local", "noappledouble", "noapplexattr", "attr_timeout=60"} {
+		if !hasOpt(mfOpts, want) {
+			t.Fatalf("macFUSE opts missing %q: %v", want, mfOpts)
+		}
+	}
+	if hasOpt(mfOpts, "nobrowse") {
+		t.Fatalf("macFUSE opts should not include nobrowse: %v", mfOpts)
+	}
+}

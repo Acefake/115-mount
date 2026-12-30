@@ -24,7 +24,7 @@ import (
 	"github.com/Acefake/115-mount/internal/webdav"
 )
 
-//go:embed static/index.html
+//go:embed static/*
 var staticFS embed.FS
 
 // Deps 聚合管理页所需的运行时依赖。

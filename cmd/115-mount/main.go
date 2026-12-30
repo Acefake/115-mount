@@ -28,7 +28,7 @@ import (
 )
 
 // version 可通过 -ldflags "-X main.version=x.y.z" 在发版时注入。
-var version = "0.4.0"
+var version = "0.4.1"
 
 func main() {
 	ringLog := diag.NewRingLog(500)
@@ -38,7 +38,7 @@ func main() {
 	var (
 		cfgPath    = flag.String("config", "", "配置文件路径（默认位于系统用户配置目录）")
 		listenAddr = flag.String("listen", "", "HTTP 监听地址（如 127.0.0.1:11580）")
-		mountPoint = flag.String("mount", "", "启动时自动挂载的本地路径（macOS 如 ~/115，Windows 如 X:）")
+		mountPoint = flag.String("mount", "", "启动时自动挂载的本地路径（macOS 如 ~/YM-DRIVE，Windows 如 X:）")
 		rootCID    = flag.String("root-cid", "", "挂载的 115 根文件夹 CID（默认 0 即根目录）")
 		headless   = flag.Bool("headless", runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "", "无界面后台模式（不启动系统托盘）")
 		noOpen     = flag.Bool("no-open", false, "未登录时不自动打开管理页")
