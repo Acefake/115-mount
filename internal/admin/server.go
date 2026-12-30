@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -56,6 +57,13 @@ type Server struct {
 	mu     sync.Mutex
 	modeMu sync.Mutex
 	ticket *pan115.QRTicket
+
+	spaceMu        sync.Mutex
+	spaceCache     *pan115.SpaceInfo
+	spaceCookie    string
+	spaceGen       uint64
+	spaceFetchedAt time.Time
+	spaceFetching  bool
 }
 
 // New 创建管理面板服务。
@@ -137,9 +145,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	var space *pan115.SpaceInfo
 	if cfg.Cookie != "" {
-		if sp, err := s.d.Pan.Raw().Space(r.Context()); err == nil {
-			space = &sp
-		}
+		space = s.getCachedSpace(cfg.Cookie)
+	} else {
+		s.clearSpaceCache()
 	}
 	var updStatus any
 	if s.d.Updater != nil {
@@ -198,6 +206,63 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"chunks":     chunkStats,
 		},
 	})
+}
+
+func (s *Server) getCachedSpace(cookie string) *pan115.SpaceInfo {
+	const ttl = 60 * time.Second
+	s.spaceMu.Lock()
+	if s.spaceCookie != cookie {
+		s.spaceGen++
+		s.spaceCache = nil
+		s.spaceCookie = cookie
+		s.spaceFetchedAt = time.Time{}
+		s.spaceFetching = false
+	}
+	var cached *pan115.SpaceInfo
+	if s.spaceCache != nil {
+		cp := *s.spaceCache
+		cached = &cp
+	}
+	needRefresh := !s.spaceFetching && (s.spaceCache == nil || time.Since(s.spaceFetchedAt) >= ttl)
+	var gen uint64
+	if needRefresh {
+		s.spaceFetching = true
+		gen = s.spaceGen
+	}
+	s.spaceMu.Unlock()
+
+	if needRefresh {
+		go func(myGen uint64) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sp, err := s.d.Pan.Raw().Space(ctx)
+			s.spaceMu.Lock()
+			defer s.spaceMu.Unlock()
+			if s.spaceGen != myGen {
+				return
+			}
+			s.spaceFetching = false
+			if err == nil {
+				cp := sp
+				s.spaceCache = &cp
+				s.spaceFetchedAt = time.Now()
+			} else {
+				// 失败后 15s 再试，避免网络抖动时高频重试。
+				s.spaceFetchedAt = time.Now().Add(-ttl + 15*time.Second)
+			}
+		}(gen)
+	}
+	return cached
+}
+
+func (s *Server) clearSpaceCache() {
+	s.spaceMu.Lock()
+	s.spaceGen++
+	s.spaceCache = nil
+	s.spaceCookie = ""
+	s.spaceFetchedAt = time.Time{}
+	s.spaceFetching = false
+	s.spaceMu.Unlock()
 }
 
 func (s *Server) handleListDirs(w http.ResponseWriter, r *http.Request) {
@@ -1047,6 +1112,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
 	s.d.Pan.Raw().SetCookie("")
 	s.d.Pan.ClearCache()
 	s.d.VFS.Chunks().Clear()
+	s.clearSpaceCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1230,6 +1296,7 @@ func (s *Server) applySession(sess pan115.Session) error {
 	s.d.Pan.Raw().SetCookie(sess.Cookie)
 	s.d.Pan.ClearCache()
 	s.d.VFS.Chunks().Clear()
+	s.clearSpaceCache()
 	return nil
 }
 

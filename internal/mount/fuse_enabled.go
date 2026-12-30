@@ -29,7 +29,7 @@ func fuseSupported() bool {
 func (m *Manager) MountSpec(spec Spec) error {
 	spec.MountPoint = NormalizeMountPoint(spec.MountPoint)
 	if spec.MountPoint == "" {
-		return errors.New("请先填写挂载路径（macOS 如 /Volumes/115，Windows 如 X:）")
+		return errors.New("请先填写挂载路径（macOS 如 ~/115，Windows 如 X:）")
 	}
 	if spec.ID == "" {
 		spec.ID = "default"
@@ -40,9 +40,9 @@ func (m *Manager) MountSpec(spec Spec) error {
 	if spec.RootCID == "" {
 		spec.RootCID = "0"
 	}
-	// 在触碰 cgofuse 前必须先确认驱动已安装，防止 Windows 下 cgofuse 的 sync.Once
-	// 把 winfsp DLL 永久缓存为 nil，导致装完驱动后无法在同一进程内直接挂载。
-	if drv := DetectDriver(); !drv.Installed {
+	// 在触碰 cgofuse 前必须先确认驱动已安装，防止 cgofuse 首次初始化失败或缓存空句柄。
+	drv := DetectDriver()
+	if !drv.Installed {
 		m.recordErr(spec.ID, drv.Hint)
 		return fmt.Errorf("%w: %s", ErrDriverMissing, drv.Hint)
 	}
@@ -86,14 +86,22 @@ func (m *Manager) MountSpec(spec Spec) error {
 	}
 	switch runtime.GOOS {
 	case "darwin":
-		opts = append(opts,
-			"-o", "local",
-			"-o", "noappledouble",
-			"-o", "noapplexattr",
-			"-o", "attr_timeout="+attrTimeout,
-			"-o", "entry_timeout="+entryTimeout,
-			"-o", "negative_timeout="+negTimeout,
-		)
+		if drv.Name == "FUSE-T" {
+			opts = append(opts,
+				"-o", "attr_timeout="+attrTimeout,
+				"-o", "entry_timeout="+entryTimeout,
+				"-o", "negative_timeout="+negTimeout,
+			)
+		} else {
+			opts = append(opts,
+				"-o", "local",
+				"-o", "noappledouble",
+				"-o", "noapplexattr",
+				"-o", "attr_timeout="+attrTimeout,
+				"-o", "entry_timeout="+entryTimeout,
+				"-o", "negative_timeout="+negTimeout,
+			)
+		}
 	case "windows":
 		opts = append(opts,
 			"-o", "FileInfoTimeout="+winTimeout,
@@ -125,7 +133,7 @@ func (m *Manager) MountSpec(spec Spec) error {
 		defer m.mu.Unlock()
 		if r, exists := m.records[spec.ID]; exists {
 			if !ok {
-				r.lastErr = "挂载进程退出，请确认已安装 " + DriverHint()
+				r.lastErr = mountExitHint(drv, spec.MountPoint)
 				m.lastErr = r.lastErr
 			}
 			r.mounted = false
@@ -150,6 +158,20 @@ func (m *Manager) MountSpec(spec Spec) error {
 	rec.active = &cgofuseActive{host: host, done: done}
 	m.mu.Unlock()
 	return nil
+}
+
+func mountExitHint(drv DriverInfo, mountPoint string) string {
+	if !drv.Installed {
+		return "未检测到本地挂载驱动：" + drv.Hint
+	}
+	switch runtime.GOOS {
+	case "windows":
+		return fmt.Sprintf("挂载 %s 失败（%s 已安装但驱动启动被拒绝或盘符不可用；请检查安全软件/火绒是否拦截了 WinFsp 驱动，或重启电脑后再试）", mountPoint, drv.Name)
+	case "darwin":
+		return fmt.Sprintf("挂载 %s 失败（%s 已安装但挂载立即退出；请确认目标目录存在且可写、或换用 ~/115 并检查“隐私与安全性 -> 文件与文件夹”权限）", mountPoint, drv.Name)
+	default:
+		return fmt.Sprintf("挂载 %s 失败（%s 进程退出，请确认目录为空且具备 /dev/fuse 访问权限）", mountPoint, drv.Name)
+	}
 }
 
 // UnmountID 卸载指定 ID 的挂载点。

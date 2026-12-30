@@ -19,19 +19,19 @@ type DriverInfo struct {
 func DetectDriver() DriverInfo {
 	switch runtime.GOOS {
 	case "darwin":
-		if exists("/Library/Filesystems/macfuse.fs") {
+		if exists("/usr/local/lib/libfuse.2.dylib") || exists("/usr/local/lib/libosxfuse.2.dylib") || exists("/Library/Filesystems/macfuse.fs") {
 			return DriverInfo{Platform: "darwin", Installed: true, Name: "macFUSE", Hint: "macFUSE 已就绪"}
 		}
-		if exists("/usr/local/lib/libfuse-t.dylib") || exists("/opt/homebrew/lib/libfuse-t.dylib") {
+		if exists("/usr/local/lib/libfuse-t.dylib") {
 			return DriverInfo{Platform: "darwin", Installed: true, Name: "FUSE-T", Hint: "FUSE-T 已就绪"}
 		}
 		return DriverInfo{
 			Platform:   "darwin",
 			Installed:  false,
-			Name:       "macFUSE / FUSE-T",
-			Hint:       "未检测到 macFUSE 或 FUSE-T；请安装后启用本地目录挂载，或直接使用零驱动 WebDAV（Finder ⌘K）",
-			InstallURL: "https://osxfuse.github.io/",
-			InstallCmd: "brew install --cask macfuse",
+			Name:       "FUSE-T",
+			Hint:       "未检测到 FUSE-T 或 macFUSE；可点击一键挂载自动安装免重启的 FUSE-T，或直接使用零驱动 WebDAV（Finder ⌘K）",
+			InstallURL: "https://github.com/macos-fuse-t/fuse-t/releases",
+			InstallCmd: "brew install macos-fuse-t/homebrew-cask/fuse-t",
 		}
 	case "windows":
 		if detectWinFspInstalled() {

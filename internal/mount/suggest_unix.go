@@ -10,38 +10,43 @@ import (
 	"strings"
 )
 
-// IsMountPointOccupied 判断目标路径是否为非空目录或已存在的普通文件。
+// IsMountPointOccupied 判断目标路径是否不可用（非空目录、普通文件，或 macOS 下无权创建的 /Volumes 路径）。
 func IsMountPointOccupied(mp string) bool {
-	mp = strings.TrimSpace(mp)
+	mp = NormalizeMountPoint(mp)
 	if mp == "" {
 		return false
 	}
-	info, err := os.Stat(mp)
+	clean := filepath.Clean(mp)
+	info, err := os.Stat(clean)
 	if err != nil {
+		if os.IsNotExist(err) && runtime.GOOS == "darwin" {
+			// 现代 macOS 的 /Volumes 仅 root 可写，普通用户无法在其中 mkdir。
+			if clean == "/Volumes" || strings.HasPrefix(clean, "/Volumes/") {
+				return os.Geteuid() != 0
+			}
+		}
 		return false
 	}
 	if !info.IsDir() {
 		return true
 	}
-	entries, err := os.ReadDir(mp)
+	entries, err := os.ReadDir(clean)
 	return err == nil && len(entries) > 0
 }
 
-// SuggestMountPoint 返回首个未被占用的默认挂载目录。
+// SuggestMountPoint 返回首个未被占用的默认挂载目录（macOS/Linux 优先使用用户主目录下 ~/115，免 sudo）。
 func SuggestMountPoint(used []string) (string, error) {
 	occupied := make(map[string]bool, len(used))
 	for _, u := range used {
-		if s := strings.TrimSpace(u); s != "" {
-			occupied[s] = true
+		if s := NormalizeMountPoint(u); s != "" {
+			occupied[filepath.Clean(s)] = true
 		}
 	}
-	base := "/Volumes/115"
-	if runtime.GOOS != "darwin" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			base = filepath.Join(home, "115")
-		} else {
-			base = "/mnt/115"
-		}
+	base := "/mnt/115"
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		base = filepath.Join(home, "115")
+	} else if runtime.GOOS == "darwin" {
+		base = "/Volumes/115"
 	}
 	candidates := make([]string, 0, 10)
 	candidates = append(candidates, base)
@@ -50,11 +55,11 @@ func SuggestMountPoint(used []string) (string, error) {
 	}
 	for _, c := range candidates {
 		if IsMountPointOccupied(c) {
-			occupied[c] = true
+			occupied[filepath.Clean(c)] = true
 		}
 	}
 	for _, c := range candidates {
-		if !occupied[c] {
+		if !occupied[filepath.Clean(c)] {
 			return c, nil
 		}
 	}

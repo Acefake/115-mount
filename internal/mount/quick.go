@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -67,7 +71,17 @@ func (d *DriverInstaller) IsRunning() bool {
 
 // CanAutoInstall 返回当前平台是否支持自动触发驱动安装。
 func CanAutoInstall() bool {
-	return runtime.GOOS == "windows"
+	return runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+}
+
+func defaultDriverName(drv DriverInfo) string {
+	if drv.Name != "" {
+		return drv.Name
+	}
+	if runtime.GOOS == "darwin" {
+		return "FUSE-T"
+	}
+	return "WinFsp"
 }
 
 // Start 在后台启动驱动安装，完成后等待驱动文件落盘并自动调用 onReady。
@@ -79,20 +93,21 @@ func (d *DriverInstaller) Start(mountPoint string, mirrors []string, onReady fun
 		d.mu.Unlock()
 		return st, false
 	}
+	drvName := defaultDriverName(d.detectFn())
 	d.status = DriverInstallStatus{
 		State:      "installing",
 		MountPoint: mountPoint,
-		Message:    "正在安装 WinFsp 驱动，请在系统弹出的权限窗口中点击允许，完成后将自动挂载 " + mountPoint,
+		Message:    "正在安装 " + drvName + " 驱动，请在系统弹出的权限窗口中确认授权，完成后将自动挂载 " + mountPoint,
 	}
 	st := d.status
 	mirrorsCopy := append([]string(nil), mirrors...)
 	d.mu.Unlock()
 
-	go d.run(mountPoint, mirrorsCopy, onReady)
+	go d.run(mountPoint, drvName, mirrorsCopy, onReady)
 	return st, true
 }
 
-func (d *DriverInstaller) run(mountPoint string, mirrors []string, onReady func() (string, error)) {
+func (d *DriverInstaller) run(mountPoint, drvName string, mirrors []string, onReady func() (string, error)) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
@@ -105,7 +120,7 @@ func (d *DriverInstaller) run(mountPoint string, mirrors []string, onReady func(
 			})
 			return
 		}
-		// 某些安装器子进程退出后 DLL 仍需短暂落盘，轮询确认驱动就绪。
+		// 某些安装器子进程退出后库文件仍需短暂落盘，轮询确认驱动就绪。
 		deadline := time.Now().Add(d.waitTimeout)
 		for !d.detectFn().Installed && time.Now().Before(deadline) {
 			select {
@@ -117,11 +132,15 @@ func (d *DriverInstaller) run(mountPoint string, mirrors []string, onReady func(
 				break
 			}
 		}
-		if !d.detectFn().Installed {
+		if drv := d.detectFn(); !drv.Installed {
+			hint := "未检测到已安装的 " + drvName + "，请确认在系统权限弹窗中已允许安装"
+			if drv.InstallCmd != "" {
+				hint += "，或手动运行 " + drv.InstallCmd
+			}
 			d.setStatus(DriverInstallStatus{
 				State:      "error",
 				MountPoint: mountPoint,
-				Error:      "未检测到已安装的 WinFsp，请确认在权限弹窗中点击了允许，或手动运行 winget install WinFsp.WinFsp",
+				Error:      hint,
 			})
 			return
 		}
@@ -181,7 +200,7 @@ func OpenLocalPath(mountPoint string) error {
 	}
 }
 
-// NormalizeMountPoint 规范化不同平台的挂载路径格式（Windows 盘符统一为 "X:"）。
+// NormalizeMountPoint 规范化不同平台的挂载路径格式（Windows 盘符统一为 "X:"，Unix 展开前导 "~/"）。
 func NormalizeMountPoint(mp string) string {
 	mp = strings.TrimSpace(mp)
 	if runtime.GOOS == "windows" {
@@ -190,6 +209,15 @@ func NormalizeMountPoint(mp string) string {
 			mp = strings.ToUpper(mp) + ":"
 		} else if len(mp) == 2 && mp[1] == ':' {
 			mp = strings.ToUpper(mp)
+		}
+		return mp
+	}
+	if mp == "~" || strings.HasPrefix(mp, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if mp == "~" {
+				return home
+			}
+			return filepath.Join(home, mp[2:])
 		}
 	}
 	return mp
@@ -203,4 +231,93 @@ func pickFromCandidates(candidates []string, occupied map[string]bool) (string, 
 		}
 	}
 	return "", fmt.Errorf("没有可用的空闲挂载路径")
+}
+
+// downloadInstallerWithMirrors 依次尝试直连与 HTTPS 镜像下载驱动安装包，
+// 并以原子临时文件 + 最小体积 + 文件头魔数校验确保安装包完整可信。
+func downloadInstallerWithMirrors(ctx context.Context, rawURL string, mirrors []string, dest string, validate func(string) bool, kind string) error {
+	if len(mirrors) == 0 {
+		mirrors = []string{""}
+	}
+	client := &http.Client{Timeout: 2 * time.Minute}
+	var lastErr error
+	for _, prefix := range mirrors {
+		target := rawURL
+		if p := strings.TrimSpace(prefix); p != "" {
+			// 安全约束：拒绝明文 HTTP 镜像，避免提权安装包遭中间人劫持。
+			if !strings.HasPrefix(strings.ToLower(p), "https://") {
+				lastErr = fmt.Errorf("已跳过非 HTTPS 镜像前缀: %s", p)
+				continue
+			}
+			if !strings.HasSuffix(p, "/") {
+				p += "/"
+			}
+			target = p + rawURL
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", "115-mount")
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d (%s)", resp.StatusCode, target)
+			continue
+		}
+		tmpFile, err := os.CreateTemp(filepath.Dir(dest), "115-mount-drv-*.tmp")
+		if err != nil {
+			resp.Body.Close()
+			return err
+		}
+		tmpName := tmpFile.Name()
+		n, copyErr := io.Copy(tmpFile, resp.Body)
+		closeErr := tmpFile.Close()
+		resp.Body.Close()
+		if copyErr != nil || closeErr != nil || n <= 100*1024 || (validate != nil && !validate(tmpName)) {
+			_ = os.Remove(tmpName)
+			if copyErr != nil {
+				lastErr = copyErr
+			} else if closeErr != nil {
+				lastErr = closeErr
+			} else if n <= 100*1024 {
+				lastErr = fmt.Errorf("下载内容过小 (%d bytes)", n)
+			} else {
+				lastErr = fmt.Errorf("下载内容不是有效的 %s 安装包 (%s)", kind, target)
+			}
+			continue
+		}
+		if err := os.Rename(tmpName, dest); err != nil {
+			_ = os.Remove(tmpName)
+			return err
+		}
+		return nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("下载失败")
+	}
+	return lastErr
+}
+
+func hasFileMagic(path string, magic []byte) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, len(magic))
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return false
+	}
+	for i := range magic {
+		if buf[i] != magic[i] {
+			return false
+		}
+	}
+	return true
 }
