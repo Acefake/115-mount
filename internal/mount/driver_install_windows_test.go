@@ -63,13 +63,22 @@ func TestWrapLoopbackPrefixHandler(t *testing.T) {
 }
 
 func TestIsStaleLoopbackMappingOutput(t *testing.T) {
-	if !isStaleLoopbackMappingOutput(`Remote name       \\127.0.0.1@51235\DavWWWRoot\m\abcdef`) {
-		t.Fatalf("expected 127.0.0.1 mapping to match")
+	if !isStaleLoopbackMappingOutput(`Remote name       \\127.0.0.1@51235\DavWWWRoot\m\abcdef`, "YM-DRIVE") {
+		t.Fatalf("expected 127.0.0.1 WebDAV mapping to match")
 	}
-	if !isStaleLoopbackMappingOutput(`Remote name       \\localhost@51235\DavWWWRoot\m\abcdef`) {
+	if !isStaleLoopbackMappingOutput(`Remote name       \\localhost@51235\DavWWWRoot\m\abcdef`, "YM-DRIVE") {
 		t.Fatalf("expected legacy localhost mapping to match")
 	}
-	if isStaleLoopbackMappingOutput(`Remote name       \\fileserver\share`) {
+	if !isStaleLoopbackMappingOutput(`Remote name       \\127.0.0.1\YM-DRIVE`, "YM-DRIVE") {
+		t.Fatalf("expected 127.0.0.1 YM-DRIVE SMB mapping to match")
+	}
+	if !isStaleLoopbackMappingOutput(`Remote name       \\127.0.0.1\MediaShare`, "MediaShare") {
+		t.Fatalf("expected custom volName loopback SMB mapping to match")
+	}
+	if isStaleLoopbackMappingOutput(`Remote name       \\127.0.0.1\Users`, "YM-DRIVE") {
+		t.Fatalf("unrelated loopback SMB share must not match")
+	}
+	if isStaleLoopbackMappingOutput(`Remote name       \\fileserver\share`, "YM-DRIVE") {
 		t.Fatalf("unrelated SMB share must not match")
 	}
 }

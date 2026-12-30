@@ -26,7 +26,7 @@ type EntryStatus struct {
 	MountPoint string `json:"mount_point"`
 	ReadOnly   bool   `json:"read_only"`
 	Mounted    bool   `json:"mounted"`
-	Backend    string `json:"backend,omitempty"` // fuse | webdav-win
+	Backend    string `json:"backend,omitempty"` // fuse | smb-win | webdav-win
 	LastError  string `json:"last_error,omitempty"`
 }
 

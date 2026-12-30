@@ -1,25 +1,33 @@
 package pan115
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/SheltonZhu/115driver/pkg/crypto/m115"
+	"github.com/SheltonZhu/115driver/pkg/driver"
 
 	"github.com/Acefake/115-mount/internal/provider"
 )
 
 const (
 	WebAPIOrigin       = "https://webapi.115.com"
+	ProAPIOrigin       = "https://proapi.115.com"
 	NatsortFilesOrigin = "https://aps.115.com"
 	DefaultUA          = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+	DownloadUA         = driver.UA115Browser
 	DefaultRef         = "https://115.com/"
 	dirPageSize        = 200
 	dirMaxPages        = 500
@@ -67,6 +75,7 @@ func (e *APIError) Error() string {
 type Client struct {
 	httpClient     *http.Client
 	baseURL        string
+	proBaseURL     string
 	listFallback   string
 	preferFallback bool
 	mu             sync.RWMutex
@@ -74,6 +83,8 @@ type Client struct {
 	secrets        []string
 	userAgent      string
 	authExpired    bool
+	cookieGen      atomic.Uint64
+	streamClient   *http.Client
 
 	rateMu       sync.Mutex
 	minGap       time.Duration
@@ -88,21 +99,31 @@ func NewClient(cookie string, minGap time.Duration) *Client {
 	c := &Client{
 		httpClient:   &http.Client{Timeout: 25 * time.Second},
 		baseURL:      WebAPIOrigin,
+		proBaseURL:   ProAPIOrigin,
 		listFallback: NatsortFilesOrigin,
 		userAgent:    DefaultUA,
 		minGap:       minGap,
+		streamClient: newStreamHTTPClient(),
 	}
 	c.SetCookie(cookie)
 	return c
 }
 
-// SetBaseURL 用于测试时替换 API 地址（同时重置目录接口备用地址）。
+// SetBaseURL 用于测试时替换 API 地址（同时重置备用地址，避免测试打到真实外网）。
 func (c *Client) SetBaseURL(u string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.baseURL = strings.TrimRight(u, "/")
+	c.proBaseURL = ""
 	c.listFallback = ""
 	c.preferFallback = false
+}
+
+// SetProBaseURL 用于测试时替换 proapi.115.com 加密取链地址。
+func (c *Client) SetProBaseURL(u string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.proBaseURL = strings.TrimRight(u, "/")
 }
 
 // SetListFallbackURL 用于测试时替换目录接口 WAF 405 备用地址。
@@ -119,6 +140,7 @@ func (c *Client) SetCookie(cookie string) {
 	defer c.mu.Unlock()
 	c.cookie = strings.TrimSpace(cookie)
 	c.authExpired = false
+	c.cookieGen.Add(1)
 	var secrets []string
 	for _, pair := range strings.Split(c.cookie, ";") {
 		idx := strings.IndexByte(pair, '=')
@@ -131,6 +153,11 @@ func (c *Client) SetCookie(cookie string) {
 		}
 	}
 	c.secrets = secrets
+}
+
+// CookieGen 返回当前登录态代际号，用于切号/退出后自动作废旧直链及 Cookie 缓存。
+func (c *Client) CookieGen() uint64 {
+	return c.cookieGen.Load()
 }
 
 // AuthExpired 返回最近一次 115 接口调用是否确认当前 Cookie 已过期/被踢出。
@@ -182,12 +209,32 @@ func (c *Client) IsThrottled() bool {
 	return time.Now().Before(c.backoffUntil)
 }
 
-// StreamClient 返回用于下载直链流的高吞吐 HTTP 客户端（不带 Cookie）。
+// StreamClient 返回共享的高吞吐直链下载客户端（支持 115 CDN 跨节点 302 透传 Cookie，并阻止 Cookie 泄露到非 115 域名）。
 func (c *Client) StreamClient() *http.Client {
+	return c.streamClient
+}
+
+func isTrusted115Host(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+		return true
+	}
+	return h == "115.com" || strings.HasSuffix(h, ".115.com") ||
+		h == "115cdn.net" || strings.HasSuffix(h, ".115cdn.net") ||
+		h == "115cdn.com" || strings.HasSuffix(h, ".115cdn.com")
+}
+
+func newStreamHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	return &http.Client{
 		Timeout: 0,
 		Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           dialer.DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          64,
 			MaxIdleConnsPerHost:   32,
@@ -196,56 +243,73 @@ func (c *Client) StreamClient() *http.Client {
 			ReadBufferSize:        128 << 10,
 			WriteBufferSize:       128 << 10,
 		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) > 0 {
+				prev := via[len(via)-1]
+				if ua := prev.Header.Get("User-Agent"); ua != "" {
+					req.Header.Set("User-Agent", ua)
+				}
+				if ck := prev.Header.Get("Cookie"); ck != "" {
+					if isTrusted115Host(req.URL.Hostname()) {
+						req.Header.Set("Cookie", ck)
+					} else {
+						req.Header.Del("Cookie")
+					}
+				}
+			}
+			return nil
+		},
 	}
 }
 
+// waitRateLimit 按优先级排队节流：取消时不预先占位，避免低优先级扫库把 lastReqAt 推远导致前台播放饥饿。
 func (c *Client) waitRateLimit(ctx context.Context) error {
 	prio := provider.PriorityFromContext(ctx)
-
-	c.rateMu.Lock()
-	now := time.Now()
-	if now.Before(c.backoffUntil) {
-		if prio == provider.PriorityLow {
-			c.rateMu.Unlock()
-			return ErrRateLimited
-		}
-		wait := time.Until(c.backoffUntil)
-		c.rateMu.Unlock()
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
+	for {
 		c.rateMu.Lock()
-	}
+		now := time.Now()
+		if now.Before(c.backoffUntil) {
+			if prio == provider.PriorityLow {
+				c.rateMu.Unlock()
+				return ErrRateLimited
+			}
+			wait := time.Until(c.backoffUntil)
+			c.rateMu.Unlock()
+			if err := sleepCtx(ctx, wait); err != nil {
+				return err
+			}
+			continue
+		}
 
-	gap := c.minGap
-	// 前台高优先级（播放取直链）放宽一半间隔，低优先级（扫库/预读）拉长间隔让路。
-	if prio == provider.PriorityHigh && gap > 0 {
-		gap = gap / 2
-	} else if prio == provider.PriorityLow && gap > 0 {
-		gap = gap * 2
-	}
+		gap := c.minGap
+		if prio == provider.PriorityHigh && gap > 0 {
+			gap = gap / 2
+		} else if prio == provider.PriorityLow && gap > 0 {
+			gap = gap * 2
+		}
 
-	if gap <= 0 {
-		c.lastReqAt = time.Now()
+		if gap <= 0 || !now.Before(c.lastReqAt.Add(gap)) {
+			c.lastReqAt = now
+			c.rateMu.Unlock()
+			return nil
+		}
+		wait := time.Until(c.lastReqAt.Add(gap))
 		c.rateMu.Unlock()
-		return nil
-	}
-	wait := time.Until(c.lastReqAt.Add(gap))
-	if wait > 0 {
-		c.lastReqAt = c.lastReqAt.Add(gap)
-	} else {
-		c.lastReqAt = time.Now()
-	}
-	c.rateMu.Unlock()
 
-	if wait <= 0 {
-		return nil
+		if err := sleepCtx(ctx, wait); err != nil {
+			return err
+		}
 	}
-	timer := time.NewTimer(wait)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -349,7 +413,7 @@ func (c *Client) doRequestURL(ctx context.Context, method, fullURL string, form 
 	}
 
 	var raw map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := decodeJSONUseNumber(body, &raw); err != nil {
 		return nil, fmt.Errorf("解析 115 响应失败: %w", err)
 	}
 	if isTruthyState(raw["state"]) {
@@ -520,22 +584,233 @@ func (c *Client) ListDir(ctx context.Context, cid string) ([]Entry, error) {
 	return nil, errors.New("115 目录条目过多，超出分页上限")
 }
 
-// DownloadURL 根据 pickCode 获取临时下载/播放直链（默认使用高优先级调度）。
-func (c *Client) DownloadURL(ctx context.Context, pickCode string) (string, error) {
+// DownloadURL 根据 pickCode 获取临时下载/播放直链及绑定请求头（默认高优先级调度）。
+// 优先使用 115 桌面端加密取链接口（proapi.115.com/app/chrome/downurl，支持 >100MB 大文件并返回 CDN 所需的签名 Cookie 与 UA），
+// 仅在测试未配置 proBaseURL 时走 /files/download 兼容路径。
+func (c *Client) DownloadURL(ctx context.Context, pickCode string) (provider.DownloadTarget, error) {
 	if pickCode == "" {
-		return "", errors.New("文件缺少 pickCode，无法获取播放直链")
+		return provider.DownloadTarget{}, errors.New("文件缺少 pickCode，无法获取播放直链")
 	}
 	ctx = provider.WithPriority(ctx, provider.PriorityHigh)
+
+	c.mu.RLock()
+	proBase := c.proBaseURL
+	c.mu.RUnlock()
+	if proBase != "" {
+		return c.downloadURLProAPI(ctx, proBase, pickCode)
+	}
+	return c.downloadURLWebAPI(ctx, pickCode)
+}
+
+func (c *Client) downloadURLWebAPI(ctx context.Context, pickCode string) (provider.DownloadTarget, error) {
+	c.mu.RLock()
+	cookie := c.cookie
+	ua := c.userAgent
+	c.mu.RUnlock()
 	q := url.Values{"pickcode": {pickCode}}
 	res, err := c.getJSON(ctx, "/files/download?"+q.Encode())
 	if err != nil {
-		return "", err
+		return provider.DownloadTarget{}, err
 	}
 	u := asString(res["file_url"])
 	if u == "" {
-		return "", errors.New("115 未返回播放地址，请检查账号权限")
+		return provider.DownloadTarget{}, errors.New("115 未返回播放地址，请检查账号权限")
 	}
-	return u, nil
+	h := make(http.Header)
+	if ua != "" {
+		h.Set("User-Agent", ua)
+	}
+	if cookie != "" {
+		h.Set("Cookie", cookie)
+	}
+	h.Set("Referer", DefaultRef)
+	return provider.DownloadTarget{URL: u, Headers: h}, nil
+}
+
+func (c *Client) downloadURLProAPI(ctx context.Context, proBase, pickCode string) (provider.DownloadTarget, error) {
+	c.mu.RLock()
+	cookie := c.cookie
+	secrets := c.secrets
+	c.mu.RUnlock()
+	if cookie == "" {
+		return provider.DownloadTarget{}, ErrAuthRequired
+	}
+	if err := c.waitRateLimit(ctx); err != nil {
+		return provider.DownloadTarget{}, err
+	}
+
+	key := m115.GenerateKey()
+	params, err := json.Marshal(map[string]string{"pickcode": pickCode})
+	if err != nil {
+		return provider.DownloadTarget{}, err
+	}
+	form := url.Values{"data": {m115.Encode(params, key)}}
+	endpoint := fmt.Sprintf("%s/app/chrome/downurl?t=%d", proBase, time.Now().Unix())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return provider.DownloadTarget{}, err
+	}
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", DownloadUA)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return provider.DownloadTarget{}, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return provider.DownloadTarget{}, err
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.recordRateLimit("HTTP 429 请求过于频繁")
+		return provider.DownloadTarget{}, ErrRateLimited
+	}
+	if resp.StatusCode == http.StatusMethodNotAllowed {
+		c.recordRateLimit("HTTP 405 触发 115 安全拦截")
+		return provider.DownloadTarget{}, ErrRateLimited
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		if resp.StatusCode == http.StatusUnauthorized {
+			c.setAuthExpiredForCookie(cookie, true)
+		}
+		return provider.DownloadTarget{}, ErrAuthRequired
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return provider.DownloadTarget{}, &httpStatusError{StatusCode: resp.StatusCode}
+	}
+
+	var raw map[string]any
+	if err := decodeJSONUseNumber(body, &raw); err != nil {
+		return provider.DownloadTarget{}, fmt.Errorf("解析 115 下载响应失败: %w", err)
+	}
+	if !isTruthyState(raw["state"]) {
+		errno := toInt(raw["errno"])
+		if errno == 0 {
+			errno = toInt(raw["errNo"])
+		}
+		if errno == 0 {
+			errno = toInt(raw["code"])
+		}
+		if errno == 0 {
+			errno = toInt(raw["msg_code"])
+		}
+		msg := firstNonEmpty(asString(raw["error"]), asString(raw["msg"]), asString(raw["message"]), "获取下载直链失败")
+		if errno == 99 || errno == 990001 || errno == 401 ||
+			strings.Contains(msg, "请先登录") || strings.Contains(msg, "重新登录") || strings.Contains(msg, "登录超时") {
+			c.setAuthExpiredForCookie(cookie, true)
+			return provider.DownloadTarget{}, ErrAuthRequired
+		}
+		if errno == 911 || strings.Contains(msg, "验证") || strings.Contains(msg, "频繁") {
+			c.recordRateLimit(fmt.Sprintf("115 风控/限频 (%d): %s", errno, msg))
+			return provider.DownloadTarget{}, ErrRateLimited
+		}
+		for _, s := range secrets {
+			if strings.Contains(msg, s) {
+				msg = "获取下载直链失败（敏感信息已隐藏）"
+				break
+			}
+		}
+		return provider.DownloadTarget{}, &APIError{Errno: errno, Message: msg}
+	}
+
+	c.recordSuccess()
+	c.setAuthExpiredForCookie(cookie, false)
+
+	encoded := asString(raw["data"])
+	if encoded == "" {
+		return provider.DownloadTarget{}, errors.New("115 未返回加密下载数据")
+	}
+	decoded, err := m115.Decode(encoded, key)
+	if err != nil {
+		return provider.DownloadTarget{}, fmt.Errorf("解密 115 下载直链失败: %w", err)
+	}
+	trimmed := strings.TrimSpace(string(decoded))
+	if trimmed == "" || trimmed == "[]" || trimmed == "{}" || trimmed == "null" {
+		return provider.DownloadTarget{}, errors.New("115 未返回有效播放地址（文件可能不存在、违规屏蔽或受账号权限限制）")
+	}
+
+	var dlMap map[string]*driver.DownloadInfo
+	if err := json.Unmarshal(decoded, &dlMap); err != nil {
+		return provider.DownloadTarget{}, fmt.Errorf("解析 115 下载直链信息失败: %w", err)
+	}
+	for _, info := range dlMap {
+		if info == nil || !info.Url.Valid || info.Url.Url == "" {
+			continue
+		}
+		h := make(http.Header)
+		h.Set("User-Agent", DownloadUA)
+		if merged := mergeDownloadCookie(cookie, resp.Cookies()); merged != "" {
+			h.Set("Cookie", merged)
+		}
+		return provider.DownloadTarget{URL: info.Url.Url, Headers: h}, nil
+	}
+	return provider.DownloadTarget{}, errors.New("115 未返回有效播放地址（文件可能不存在、违规屏蔽或受账号权限限制）")
+}
+
+// mergeDownloadCookie 按键名去重合并原始 Cookie 与下载接口下发的 Set-Cookie，
+// 防止旧同名 Cookie 排在前面遮蔽新签名值，同时过滤空段与删除指令（MaxAge < 0）。
+func mergeDownloadCookie(baseCookie string, respCookies []*http.Cookie) string {
+	type kv struct {
+		name string
+		val  string
+	}
+	var order []kv
+	index := make(map[string]int)
+
+	setCookie := func(name, val string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if pos, ok := index[name]; ok {
+			order[pos].val = val
+			return
+		}
+		index[name] = len(order)
+		order = append(order, kv{name: name, val: val})
+	}
+	delCookie := func(name string) {
+		name = strings.TrimSpace(name)
+		if pos, ok := index[name]; ok {
+			order[pos].name = ""
+			delete(index, name)
+		}
+	}
+
+	for _, raw := range strings.Split(baseCookie, ";") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		eq := strings.IndexByte(raw, '=')
+		if eq <= 0 {
+			continue
+		}
+		setCookie(raw[:eq], strings.TrimSpace(raw[eq+1:]))
+	}
+	for _, ck := range respCookies {
+		if ck == nil || strings.TrimSpace(ck.Name) == "" {
+			continue
+		}
+		if ck.MaxAge < 0 {
+			delCookie(ck.Name)
+			continue
+		}
+		setCookie(ck.Name, ck.Value)
+	}
+
+	parts := make([]string, 0, len(order))
+	for _, item := range order {
+		if item.name == "" {
+			continue
+		}
+		parts = append(parts, item.name+"="+item.val)
+	}
+	return strings.Join(parts, "; ")
 }
 
 // Space 查询网盘总空间与剩余空间。
@@ -701,12 +976,20 @@ func (c *Client) TryRapidUpload(ctx context.Context, parentCID, fileName string,
 	return false, nil
 }
 
+func decodeJSONUseNumber(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
 func isTruthyState(v any) bool {
 	switch x := v.(type) {
 	case bool:
 		return x
 	case float64:
 		return x == 1
+	case json.Number:
+		return x.String() == "1"
 	case int:
 		return x == 1
 	case string:

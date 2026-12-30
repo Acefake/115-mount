@@ -120,6 +120,33 @@ func (f *FS) API() provider.Provider {
 	return f.api
 }
 
+// IsOSProbeName 识别 Windows/macOS 资源管理器频繁探测的虚拟元数据文件，
+// 在 FUSE / SMB / WebDAV 三层统一短路，避免在冷启动或异常时反复穿透到 115 接口。
+func IsOSProbeName(name string) bool {
+	base := strings.ToLower(strings.TrimSpace(name))
+	if base == "" {
+		return false
+	}
+	if strings.HasPrefix(base, "._") {
+		return true
+	}
+	switch base {
+	case "desktop.ini", "autorun.inf", "thumbs.db", ".ds_store", ".spotlight-v100", ".trashes", ".fseventsd":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsOSProbePath 判断整条路径的末段是否为 OS 虚拟探测文件。
+func IsOSProbePath(rawPath string) bool {
+	clean := CleanPath(rawPath)
+	if clean == "/" {
+		return false
+	}
+	return IsOSProbeName(path.Base(clean))
+}
+
 // CleanPath 规范化路径为以 / 开头的 POSIX 路径。
 func CleanPath(p string) string {
 	if p == "" {
@@ -173,19 +200,13 @@ func (f *FS) Resolve(ctx context.Context, rawPath string) (Node, error) {
 				}
 			}
 		}
-		entries, err := f.api.ListDir(ctx, currentCID)
+		var ok bool
+		var err error
+		found, ok, err = f.api.LookupEntry(ctx, currentCID, seg)
 		if err != nil {
 			return Node{}, err
 		}
-		matched := false
-		for _, e := range entries {
-			if e.Name == seg {
-				found = e
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		if !ok {
 			return Node{}, ErrNotFound
 		}
 		parentCID = currentCID
@@ -210,6 +231,11 @@ func (f *FS) List(ctx context.Context, rawPath string) ([]provider.Entry, error)
 	if err != nil {
 		return nil, err
 	}
+	return f.ListNode(ctx, node)
+}
+
+// ListNode 直接列出已解析目录节点的子节点，避免调用方重复 Resolve。
+func (f *FS) ListNode(ctx context.Context, node Node) ([]provider.Entry, error) {
 	if !node.Entry.IsDir {
 		return nil, errors.New("目标不是文件夹")
 	}
@@ -264,6 +290,25 @@ func (f *FS) ReadAt(ctx context.Context, entry provider.Entry, dst []byte, offse
 	return f.chunks.ReadAt(ctx, entry.PickCode, entry.Size, dst, offset)
 }
 
+// ProbeAtNode 校验节点在 offset 处的首个分片可读（本地暂存直接通过，不更新顺序预读状态）。
+func (f *FS) ProbeAtNode(ctx context.Context, node Node, offset int64) error {
+	if node.Entry.IsDir {
+		return errors.New("无法读取目录")
+	}
+	if offset < 0 || offset >= node.Entry.Size {
+		return nil
+	}
+	if st := f.Staging(); st != nil {
+		if se, ok := st.Lookup(node.ParentCID, node.Entry.Name); ok && !se.Deleted && se.Materialized {
+			return nil
+		}
+	}
+	if f.chunks == nil {
+		return nil
+	}
+	return f.chunks.ProbeAt(ctx, node.Entry.PickCode, node.Entry.Size, offset)
+}
+
 // ReadAtNode 按路径节点读取字节，优先直读本地 StagingStore 热副本（0 网络延迟）。
 func (f *FS) ReadAtNode(ctx context.Context, node Node, dst []byte, offset int64) (int, error) {
 	if node.Entry.IsDir {
@@ -274,8 +319,17 @@ func (f *FS) ReadAtNode(ctx context.Context, node Node, dst []byte, offset int64
 	}
 	if st := f.Staging(); st != nil {
 		if se, ok := st.Lookup(node.ParentCID, node.Entry.Name); ok && !se.Deleted && se.Materialized {
-			if pinned, ok := st.OpenReader(se.ID); ok {
-				defer st.CloseReader(pinned.ID)
+			if pinned, release, ok := st.OpenReader(se.ID); ok {
+				defer release()
+				fObj, err := os.Open(pinned.LocalPath)
+				if err == nil {
+					defer fObj.Close()
+					n, rErr := fObj.ReadAt(dst, offset)
+					if errors.Is(rErr, io.EOF) && n > 0 {
+						rErr = nil
+					}
+					return n, rErr
+				}
 				return st.ReadAt(pinned.ID, dst, offset)
 			}
 		}
@@ -283,9 +337,10 @@ func (f *FS) ReadAtNode(ctx context.Context, node Node, dst []byte, offset int64
 	return f.chunks.ReadAt(ctx, node.Entry.PickCode, node.Entry.Size, dst, offset)
 }
 
-// PinHeadTailAsync 在上传成功后将本地文件的头尾分片异步沉淀到 L2 磁盘 .pin 常驻缓存。
+// PinHeadTailAsync 在上传成功后将本地文件的头尾分片沉淀到 L2 磁盘 .pin 常驻缓存
+// （由上传队列在 OpenFileSnapshot 引用保护下的后台协程中同步调用，避免文件被提前淘汰删除）。
 func (f *FS) PinHeadTailAsync(localPath, pickCode string, size int64) {
-	if pickCode == "" || size <= 0 || f.chunks == nil {
+	if pickCode == "" || size <= 0 || f.chunks == nil || localPath == "" {
 		return
 	}
 	disk := f.chunks.Disk()
@@ -293,33 +348,31 @@ func (f *FS) PinHeadTailAsync(localPath, pickCode string, size int64) {
 		return
 	}
 	chunkSize := f.chunks.ChunkSize()
-	go func() {
-		file, err := os.Open(localPath)
-		if err != nil {
+	file, err := os.Open(localPath)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	pinIdx := func(idx int64) {
+		start := idx * chunkSize
+		if start >= size {
 			return
 		}
-		defer file.Close()
-		pinIdx := func(idx int64) {
-			start := idx * chunkSize
-			if start >= size {
-				return
-			}
-			length := chunkSize
-			if start+length > size {
-				length = size - start
-			}
-			buf := make([]byte, length)
-			n, err := file.ReadAt(buf, start)
-			if n > 0 && (err == nil || errors.Is(err, io.EOF)) {
-				disk.Put(pickCode, idx, buf[:n], true)
-			}
+		length := chunkSize
+		if start+length > size {
+			length = size - start
 		}
-		pinIdx(0)
-		lastIdx := (size - 1) / chunkSize
-		if lastIdx > 0 {
-			pinIdx(lastIdx)
+		buf := make([]byte, length)
+		n, err := file.ReadAt(buf, start)
+		if n > 0 && (err == nil || errors.Is(err, io.EOF)) {
+			disk.Put(pickCode, chunkSize, idx, buf[:n], true)
 		}
-	}()
+	}
+	pinIdx(0)
+	lastIdx := (size - 1) / chunkSize
+	if lastIdx > 0 {
+		pinIdx(lastIdx)
+	}
 }
 
 // Mkdir 在指定路径新建文件夹（受只读锁保护）。
@@ -341,7 +394,7 @@ func (f *FS) Mkdir(ctx context.Context, rawPath string) (string, error) {
 	return f.api.Mkdir(ctx, parentNode.Entry.ID, path.Base(clean))
 }
 
-// RenameOrMove 重命名或移动节点（受只读锁保护）。
+// RenameOrMove 重命名或移动节点（受只读锁保护；目标已存在同名文件时自动覆写替换）。
 func (f *FS) RenameOrMove(ctx context.Context, oldPath, newPath string) error {
 	if f.ReadOnly() {
 		return ErrReadOnly
@@ -351,6 +404,9 @@ func (f *FS) RenameOrMove(ctx context.Context, oldPath, newPath string) error {
 	if oldClean == "/" || newClean == "/" {
 		return errors.New("不能移动或重命名根目录")
 	}
+	if oldClean == newClean {
+		return nil
+	}
 	srcNode, err := f.Resolve(ctx, oldClean)
 	if err != nil {
 		return err
@@ -358,6 +414,7 @@ func (f *FS) RenameOrMove(ctx context.Context, oldPath, newPath string) error {
 	oldDir, oldBase := path.Dir(oldClean), path.Base(oldClean)
 	newDir, newBase := path.Dir(newClean), path.Base(newClean)
 
+	dstParentID := srcNode.ParentCID
 	if oldDir != newDir {
 		dstParent, err := f.Resolve(ctx, newDir)
 		if err != nil {
@@ -366,12 +423,28 @@ func (f *FS) RenameOrMove(ctx context.Context, oldPath, newPath string) error {
 		if !dstParent.Entry.IsDir {
 			return errors.New("目标父路径不是文件夹")
 		}
-		if err := f.api.Move(ctx, srcNode.Entry.ID, dstParent.Entry.ID); err != nil {
+		dstParentID = dstParent.Entry.ID
+	}
+
+	// 若目标已存在同名远端文件（非目录且非自身），先移入回收站以保证 POSIX/Windows 原子覆写语义。
+	if existing, exists, lErr := f.api.LookupEntry(ctx, dstParentID, newBase); lErr == nil && exists && existing.ID != srcNode.Entry.ID {
+		if existing.IsDir != srcNode.Entry.IsDir {
+			return errors.New("目标已存在同名异类条目")
+		}
+		if !existing.IsDir {
+			if err := f.api.Delete(ctx, dstParentID, existing.ID); err != nil {
+				return err
+			}
+		}
+	}
+
+	if oldDir != newDir {
+		if err := f.api.Move(ctx, srcNode.ParentCID, srcNode.Entry.ID, dstParentID); err != nil {
 			return err
 		}
 	}
 	if oldBase != newBase {
-		if err := f.api.Rename(ctx, srcNode.Entry.ID, newBase); err != nil {
+		if err := f.api.Rename(ctx, dstParentID, srcNode.Entry.ID, newBase); err != nil {
 			return err
 		}
 	}

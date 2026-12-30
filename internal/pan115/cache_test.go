@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -144,5 +145,265 @@ func TestClient_ListDirFallsBackOnWAF405AndDetectsAuthExpired(t *testing.T) {
 	c.SetCookie("UID=1; CID=3")
 	if c.AuthExpired() {
 		t.Fatalf("expected AuthExpired=false after SetCookie")
+	}
+}
+
+func TestClient_DownloadURLHeadersAndProAPIErrors(t *testing.T) {
+	// 1. mergeDownloadCookie 应按键名覆盖旧值、过滤尾部分号并处理 MaxAge < 0 删除
+	merged := mergeDownloadCookie("UID=1; acw_tc=old; CID=2; dead=1; ", []*http.Cookie{
+		{Name: "acw_tc", Value: "tok123", Path: "/", Domain: ".115.com"},
+		{Name: "dead", Value: "", MaxAge: -1},
+		{Name: "dl_sign", Value: "sig456"},
+	})
+	if merged != "UID=1; acw_tc=tok123; CID=2; dl_sign=sig456" {
+		t.Fatalf("unexpected merged cookie: %q", merged)
+	}
+
+	// 2. SetCookie 变更登录态代际后，CachedClient 不得复用旧账号的直链与 Cookie
+	var webapiCalls atomic.Int32
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := webapiCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"state":    true,
+			"file_url": "http://127.0.0.1/file-" + string(rune('0'+n)),
+		})
+	}))
+	defer webSrv.Close()
+
+	c2 := NewClient("UID=acc1; CID=1", 0)
+	c2.SetBaseURL(webSrv.URL)
+	cc := NewCachedClient(c2, time.Minute, time.Hour)
+	t1, err := cc.DownloadURL(context.Background(), "pcA", false)
+	if err != nil {
+		t.Fatalf("first DownloadURL failed: %v", err)
+	}
+	if !strings.Contains(t1.Headers.Get("Cookie"), "UID=acc1") {
+		t.Fatalf("expected acc1 cookie, got %q", t1.Headers.Get("Cookie"))
+	}
+	c2.SetCookie("UID=acc2; CID=2")
+	t2, err := cc.DownloadURL(context.Background(), "pcA", false)
+	if err != nil {
+		t.Fatalf("second DownloadURL after SetCookie failed: %v", err)
+	}
+	if !strings.Contains(t2.Headers.Get("Cookie"), "UID=acc2") || webapiCalls.Load() != 2 {
+		t.Fatalf("expected cache miss with acc2 cookie after SetCookie, got cookie=%q calls=%d", t2.Headers.Get("Cookie"), webapiCalls.Load())
+	}
+
+	// 3. proapi 通道必须携带 DownloadUA 并识别登录过期
+	var gotUA, gotCookie, gotData string
+	proSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotCookie = r.Header.Get("Cookie")
+		_ = r.ParseForm()
+		gotData = r.FormValue("data")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"state": false,
+			"errno": 990001,
+			"msg":   "登录超时，请重新登录。",
+		})
+	}))
+	defer proSrv.Close()
+
+	c := NewClient("UID=1; CID=2; SEID=3", 0)
+	c.SetProBaseURL(proSrv.URL)
+	_, err = c.DownloadURL(context.Background(), "pc123")
+	if err != ErrAuthRequired {
+		t.Fatalf("expected ErrAuthRequired from proapi, got %v", err)
+	}
+	if gotUA != DownloadUA {
+		t.Fatalf("expected User-Agent=%q, got %q", DownloadUA, gotUA)
+	}
+	if !strings.Contains(gotCookie, "UID=1") {
+		t.Fatalf("expected Cookie to be sent to proapi, got %q", gotCookie)
+	}
+	if gotData == "" {
+		t.Fatalf("expected encrypted data form field")
+	}
+	if !c.AuthExpired() {
+		t.Fatalf("expected AuthExpired=true after proapi 990001")
+	}
+}
+
+func TestCachedClient_LookupEntryAndPreciseInvalidation(t *testing.T) {
+	var listCalls sync.Map // cid -> *atomic.Int32
+	getCounter := func(cid string) *atomic.Int32 {
+		v, _ := listCalls.LoadOrStore(cid, &atomic.Int32{})
+		return v.(*atomic.Int32)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files":
+			cid := r.URL.Query().Get("cid")
+			getCounter(cid).Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"count": 1,
+				"data": []map[string]any{
+					{"fid": "f-" + cid, "n": "item-" + cid + ".txt", "s": 100, "pc": "pc-" + cid, "te": 1700000000},
+				},
+			})
+		case "/files/batch_rename", "/files/move":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	raw := NewClient("UID=1; CID=2", 0)
+	raw.SetBaseURL(srv.URL)
+	cc := NewCachedClient(raw, time.Minute, time.Hour)
+	defer cc.Close()
+
+	// 预热三个目录：dirA("1"), dirB("2"), dirC("3")
+	for _, cid := range []string{"1", "2", "3"} {
+		e, ok, err := cc.LookupEntry(context.Background(), cid, "item-"+cid+".txt")
+		if err != nil || !ok || e.ID != "f-"+cid {
+			t.Fatalf("LookupEntry(%s) failed: entry=%+v ok=%v err=%v", cid, e, ok, err)
+		}
+	}
+
+	// Rename dirA 内的文件：仅 dirA 失效，dirB 与 dirC 保持缓存命中。
+	if err := cc.Rename(context.Background(), "1", "f-1", "renamed.txt"); err != nil {
+		t.Fatalf("Rename failed: %v", err)
+	}
+	_, _, _ = cc.LookupEntry(context.Background(), "1", "item-1.txt")
+	_, _, _ = cc.LookupEntry(context.Background(), "2", "item-2.txt")
+	_, _, _ = cc.LookupEntry(context.Background(), "3", "item-3.txt")
+	if getCounter("1").Load() != 2 || getCounter("2").Load() != 1 || getCounter("3").Load() != 1 {
+		t.Fatalf("expected only dir 1 invalidated on Rename, got counts 1=%d 2=%d 3=%d",
+			getCounter("1").Load(), getCounter("2").Load(), getCounter("3").Load())
+	}
+
+	// Move dirA -> dirB：仅 dirA 与 dirB 失效，dirC 仍保持缓存命中。
+	if err := cc.Move(context.Background(), "1", "f-1", "2"); err != nil {
+		t.Fatalf("Move failed: %v", err)
+	}
+	_, _, _ = cc.LookupEntry(context.Background(), "1", "item-1.txt")
+	_, _, _ = cc.LookupEntry(context.Background(), "2", "item-2.txt")
+	_, _, _ = cc.LookupEntry(context.Background(), "3", "item-3.txt")
+	if getCounter("1").Load() != 3 || getCounter("2").Load() != 2 || getCounter("3").Load() != 1 {
+		t.Fatalf("expected only dirs 1&2 invalidated on Move, got counts 1=%d 2=%d 3=%d",
+			getCounter("1").Load(), getCounter("2").Load(), getCounter("3").Load())
+	}
+}
+
+func TestCachedClient_DirGenRejectsStaleWriteback(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"count": 1,
+				"data": []map[string]any{
+					{"fid": "1", "n": "stale.txt", "s": 1, "pc": "pc1", "te": 1700000000},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"state": true,
+			"count": 1,
+			"data": []map[string]any{
+				{"fid": "2", "n": "fresh.txt", "s": 2, "pc": "pc2", "te": 1700000001},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	raw := NewClient("UID=1; CID=2", 0)
+	raw.SetBaseURL(srv.URL)
+	cc := NewCachedClient(raw, time.Minute, time.Hour)
+	defer cc.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = cc.ListDir(context.Background(), "10")
+	}()
+
+	<-firstStarted
+	// 在首个 ListDir 回源途中失效目录 10，旧快照不得写入缓存。
+	cc.InvalidateDir("10")
+	close(releaseFirst)
+	<-done
+
+	e, ok, err := cc.LookupEntry(context.Background(), "10", "fresh.txt")
+	if err != nil || !ok || e.ID != "2" {
+		t.Fatalf("expected fresh snapshot after mid-flight invalidation, got entry=%+v ok=%v err=%v", e, ok, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 upstream calls, got %d", calls.Load())
+	}
+}
+
+func TestCachedClient_URLSingleflightAndSpaceCache(t *testing.T) {
+	var urlCalls atomic.Int32
+	var spaceCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files/download":
+			urlCalls.Add(1)
+			time.Sleep(35 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state":    true,
+				"file_url": "http://127.0.0.1/dl/ok",
+			})
+		case "/files/index_info":
+			spaceCalls.Add(1)
+			time.Sleep(25 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"data": map[string]any{
+					"space_info": map[string]any{
+						"all_total":  map[string]any{"size": 1000},
+						"all_remain": map[string]any{"size": 600},
+						"all_use":    map[string]any{"size": 400},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	raw := NewClient("UID=1; CID=2", 0)
+	raw.SetBaseURL(srv.URL)
+	cc := NewCachedClient(raw, time.Minute, time.Hour)
+	defer cc.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, err := cc.DownloadURL(context.Background(), "pc-sf", false); err != nil {
+				t.Errorf("DownloadURL failed: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			sp, err := cc.Space(context.Background())
+			if err != nil || sp.Total != 1000 {
+				t.Errorf("Space failed: sp=%+v err=%v", sp, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if urlCalls.Load() != 1 {
+		t.Fatalf("expected 1 DownloadURL upstream call via singleflight, got %d", urlCalls.Load())
+	}
+	if spaceCalls.Load() != 1 {
+		t.Fatalf("expected 1 Space upstream call via singleflight+TTL, got %d", spaceCalls.Load())
 	}
 }

@@ -28,7 +28,7 @@ import (
 )
 
 // version 可通过 -ldflags "-X main.version=x.y.z" 在发版时注入。
-var version = "0.3.2"
+var version = "0.4.0"
 
 func main() {
 	ringLog := diag.NewRingLog(500)
@@ -118,6 +118,9 @@ func main() {
 		cancel()
 		_ = mounter.UnmountAll()
 		uploads.Close()
+		staging.Close()
+		chunkCache.Close()
+		cachedClient.Close()
 		if srv != nil {
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer shutCancel()
@@ -152,8 +155,10 @@ func main() {
 	rootMux.Handle("/", adm.Handler())
 
 	srv = &http.Server{
-		Addr:    cfg.ListenAddr,
-		Handler: rootMux,
+		Addr:              cfg.ListenAddr,
+		Handler:           rootMux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	// 启动时自动挂载已勾选 AutoMount 的挂载点（或命令行指定的 -mount）。

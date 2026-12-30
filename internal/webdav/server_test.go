@@ -295,3 +295,75 @@ func TestWebDAVServer_OSProbeShortCircuitAndZeroByteAndAuth503(t *testing.T) {
 		t.Fatalf("expected explicit 0 getcontentlength in PROPFIND: %s", rec.Body.String())
 	}
 }
+
+func TestWebDAVServer_GetReturnsErrorInsteadOfEmpty206WhenCDN403(t *testing.T) {
+	var srvURL string
+	mock115 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"count": 1,
+				"data": []map[string]any{
+					{"fid": "77", "n": "clip.mp4", "s": 1024, "pc": "pc77", "te": 1700000000},
+				},
+			})
+		case "/files/download":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state":    true,
+				"file_url": srvURL + "/cdn-403",
+			})
+		case "/cdn-403":
+			http.Error(w, `{"message":"no cookie","status":403}`, http.StatusForbidden)
+		}
+	}))
+	srvURL = mock115.URL
+	defer mock115.Close()
+
+	raw := pan115.NewClient("UID=1", 0)
+	raw.SetBaseURL(mock115.URL)
+	cc := pan115.NewCachedClient(raw, time.Minute, time.Hour)
+	chunks := vfs.NewChunkCache(cc, raw.StreamClient(), nil, 64<<10, 8<<20, 0)
+	v := vfs.New(cc, "0", chunks, true)
+	dav := New(v, nil, "/dav", "", "", true)
+
+	req := httptest.NewRequest(http.MethodGet, "/dav/clip.mp4", nil)
+	req.Header.Set("Range", "bytes=0-63")
+	rec := httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when upstream CDN fails with 403, got %d (body=%q)", rec.Code, rec.Body.String())
+	}
+
+	// 越界 Range 应跳过预检并由 ServeContent 返回 416
+	req = httptest.NewRequest(http.MethodGet, "/dav/clip.mp4", nil)
+	req.Header.Set("Range", "bytes=2048-4096")
+	rec = httptest.NewRecorder()
+	dav.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("expected 416 for unsatisfiable range, got %d", rec.Code)
+	}
+
+	// 覆盖 parseRangeProbeOffset 边界用例
+	cases := []struct {
+		hdr    string
+		size   int64
+		want   int64
+		wantOK bool
+	}{
+		{"", 1000, 0, true},
+		{"bytes=100-200", 1000, 100, true},
+		{"bytes=500-", 1000, 500, true},
+		{"bytes=-64", 1000, 936, true},
+		{"bytes=-2000", 1000, 0, true},
+		{"bytes=1000-1024", 1000, 0, false},
+		{"bytes=200-100", 1000, 0, false},
+		{"bytes=abc-def", 1000, 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := parseRangeProbeOffset(tc.hdr, tc.size)
+		if got != tc.want || ok != tc.wantOK {
+			t.Fatalf("parseRangeProbeOffset(%q, %d) = (%d, %v), want (%d, %v)", tc.hdr, tc.size, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}

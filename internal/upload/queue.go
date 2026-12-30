@@ -2,12 +2,12 @@ package upload
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +28,8 @@ const (
 	StateDone       TaskState = "done"
 	StateError      TaskState = "error"
 	StateCanceled   TaskState = "canceled"
+
+	maxUploadAutoRetries = 3
 )
 
 // Task 描述一条后台异步上传/秒传任务。
@@ -62,7 +64,12 @@ type taskRuntime struct {
 	timer  *time.Timer
 }
 
-// Queue 管理带防抖、并发控制、取消与进度监控的异步上传队列。
+type stgLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// Queue 管理带防抖、同文件串行、瞬态自动重试、并发控制与优雅关闭的异步上传队列。
 type Queue struct {
 	api        *pan115.CachedClient
 	backend    pan115.UploadBackend
@@ -74,13 +81,15 @@ type Queue struct {
 
 	tasks       map[string]*taskRuntime
 	order       []string
-	activeByStg map[string]string // stagedID -> taskID
+	activeByStg map[string]string        // stagedID -> taskID
+	stgLocks    map[string]*stgLockEntry // 引用计数串行化同一 stagedID 的真实上传，防止双任务竞态与表泄漏
 
 	debounce    time.Duration
 	concurrency int
 	ch          chan string
 	done        chan struct{}
 	closed      bool
+	wg          sync.WaitGroup
 }
 
 // NewQueue 创建并启动后台上传工作池（兼容旧签名，默认单路无外部暂存）。
@@ -115,15 +124,39 @@ func NewQueueWithBackend(api *pan115.CachedClient, backend pan115.UploadBackend,
 		onUploaded:  cfg.OnUploaded,
 		tasks:       make(map[string]*taskRuntime),
 		activeByStg: make(map[string]string),
+		stgLocks:    make(map[string]*stgLockEntry),
 		debounce:    debounce,
 		concurrency: conc,
-		ch:          make(chan string, 512),
+		ch:          make(chan string, 1024),
 		done:        make(chan struct{}),
 	}
 	for i := 0; i < conc; i++ {
+		q.wg.Add(1)
 		go q.worker()
 	}
 	return q
+}
+
+func (q *Queue) acquireStagedLock(stagedID string) func() {
+	q.mu.Lock()
+	entry, ok := q.stgLocks[stagedID]
+	if !ok {
+		entry = &stgLockEntry{}
+		q.stgLocks[stagedID] = entry
+	}
+	entry.refs++
+	q.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		q.mu.Lock()
+		entry.refs--
+		if entry.refs <= 0 && q.stgLocks[stagedID] == entry {
+			delete(q.stgLocks, stagedID)
+		}
+		q.mu.Unlock()
+	}
 }
 
 // Configure 热更新防抖窗口（并发数变更将在重启后完全生效）。
@@ -175,14 +208,19 @@ func (q *Queue) enqueueInternal(stagedID string, gen uint64, parentCID, fileName
 	var prevCancel context.CancelFunc
 	var prevTimer *time.Timer
 	q.mu.Lock()
+	if q.closed {
+		t.State = StateCanceled
+		t.Error = "上传队列已关闭"
+		q.mu.Unlock()
+		return *t
+	}
 	if stagedID != "" {
 		if oldID, ok := q.activeByStg[stagedID]; ok {
 			if oldRT, exists := q.tasks[oldID]; exists {
 				prevCancel = oldRT.cancel
 				prevTimer = oldRT.timer
-				if oldRT.task.State == StateQueued || oldRT.task.State == StateHashing ||
-					oldRT.task.State == StateRapidCheck || oldRT.task.State == StateUploading ||
-					oldRT.task.State == StateCompleting {
+				oldRT.timer = nil
+				if isActiveState(oldRT.task.State) {
 					oldRT.task.State = StateCanceled
 					oldRT.task.Error = "已被新版本覆盖"
 					oldRT.task.FinishedAt = time.Now()
@@ -218,13 +256,26 @@ func (q *Queue) enqueueInternal(stagedID string, gen uint64, parentCID, fileName
 	return *t
 }
 
+func isActiveState(st TaskState) bool {
+	switch st {
+	case StateQueued, StateHashing, StateRapidCheck, StateUploading, StateCompleting:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalState(st TaskState) bool {
+	return st == StateDone || st == StateCanceled || st == StateError
+}
+
 func (q *Queue) dispatch(id string) {
 	q.mu.RLock()
 	rt, ok := q.tasks[id]
 	closed := q.closed
-	isActive := ok && rt.task.State == StateQueued
+	isQueued := ok && rt.task.State == StateQueued
 	q.mu.RUnlock()
-	if closed || !isActive {
+	if closed || !isQueued {
 		return
 	}
 	select {
@@ -232,7 +283,6 @@ func (q *Queue) dispatch(id string) {
 		return
 	case q.ch <- id:
 	default:
-		// 队列已满时异步塞入，通过 done channel 避免向已关闭 channel 发送。
 		go func() {
 			select {
 			case <-q.done:
@@ -243,15 +293,36 @@ func (q *Queue) dispatch(id string) {
 	}
 }
 
+// trimHistoryLocked 仅裁剪已结束的终态历史记录（最多保留 200 条终态），绝不删除排队中或上传中的活跃任务。
 func (q *Queue) trimHistoryLocked() {
-	const maxHistory = 200
-	for len(q.order) > maxHistory {
-		drop := q.order[len(q.order)-1]
-		q.order = q.order[:len(q.order)-1]
-		if rt, ok := q.tasks[drop]; ok && rt.timer != nil {
+	const maxTerminalHistory = 200
+	terminalCount := 0
+	for _, id := range q.order {
+		if rt, ok := q.tasks[id]; ok && isTerminalState(rt.task.State) {
+			terminalCount++
+		}
+	}
+	if terminalCount <= maxTerminalHistory {
+		return
+	}
+	toDrop := terminalCount - maxTerminalHistory
+	// 从尾部（最旧）开始删除终态记录。
+	for i := len(q.order) - 1; i >= 0 && toDrop > 0; i-- {
+		id := q.order[i]
+		rt, ok := q.tasks[id]
+		if !ok {
+			q.order = append(q.order[:i], q.order[i+1:]...)
+			continue
+		}
+		if !isTerminalState(rt.task.State) {
+			continue
+		}
+		if rt.timer != nil {
 			rt.timer.Stop()
 		}
-		delete(q.tasks, drop)
+		delete(q.tasks, id)
+		q.order = append(q.order[:i], q.order[i+1:]...)
+		toDrop--
 	}
 }
 
@@ -331,6 +402,7 @@ func (q *Queue) Retry(id string) error {
 			if activeRT, ok := q.tasks[activeID]; ok {
 				prevCancel = activeRT.cancel
 				prevTimer = activeRT.timer
+				activeRT.timer = nil
 				activeRT.task.State = StateCanceled
 				activeRT.task.Error = "已被重试任务替代"
 				activeRT.task.FinishedAt = time.Now()
@@ -402,7 +474,7 @@ func (q *Queue) List() []Task {
 	return out
 }
 
-// Close 优雅停止防抖定时器并取消进行中上传（未完成条目仍留在 StagingStore 供下次恢复）。
+// Close 优雅停止防抖定时器、取消进行中上传并等待 worker 收敛（未完成条目仍留在 StagingStore 供下次恢复）。
 func (q *Queue) Close() {
 	q.mu.Lock()
 	if q.closed {
@@ -429,9 +501,11 @@ func (q *Queue) Close() {
 		fn()
 	}
 	close(q.done)
+	q.wg.Wait()
 }
 
 func (q *Queue) worker() {
+	defer q.wg.Done()
 	for {
 		select {
 		case <-q.done:
@@ -440,6 +514,33 @@ func (q *Queue) worker() {
 			q.process(id)
 		}
 	}
+}
+
+func isRetryableUploadErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, pan115.ErrAuthRequired) || os.IsNotExist(err) {
+		return false
+	}
+	if errors.Is(err, pan115.ErrRateLimited) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "timeout") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "限频") ||
+		strings.Contains(msg, "temporarily") ||
+		strings.Contains(msg, "502") ||
+		strings.Contains(msg, "503") ||
+		strings.Contains(msg, "504") ||
+		strings.Contains(msg, "429")
 }
 
 func (q *Queue) process(id string) {
@@ -470,14 +571,30 @@ func (q *Queue) process(id string) {
 		if stagedID != "" && q.activeByStg[stagedID] == id {
 			delete(q.activeByStg, stagedID)
 		}
+		q.trimHistoryLocked()
 		q.mu.Unlock()
 	}()
 
+	// 同一 stagedID 严格串行，避免旧版本刚取消还在退场时新版本并发读写或重命名冲突。
+	if stagedID != "" {
+		releaseLock := q.acquireStagedLock(stagedID)
+		defer releaseLock()
+	}
+
+	var releaseSnapshot func()
 	if q.staging != nil && stagedID != "" {
 		if !q.staging.MarkUploading(stagedID, gen, id) {
 			q.markCanceled(id, "文件已被修改或移除，跳过旧版本上传")
 			return
 		}
+		snapPath, _, rel, ok := q.staging.OpenFileSnapshot(stagedID, gen)
+		if !ok {
+			q.markCanceled(id, "暂存快照已被新版本替换，跳过上传")
+			return
+		}
+		localPath = snapPath
+		releaseSnapshot = rel
+		defer releaseSnapshot()
 	}
 
 	if q.backend == nil {
@@ -485,29 +602,60 @@ func (q *Queue) process(id string) {
 		return
 	}
 
-	res, err := q.backend.UploadFile(ctx, parentCID, fileName, localPath, func(p pan115.UploadProgress) {
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		cur, exists := q.tasks[id]
-		if !exists || cur.task.State == StateCanceled {
-			return
+	var res pan115.UploadResult
+	var err error
+	for attempt := 0; attempt < maxUploadAutoRetries; attempt++ {
+		if err = ctx.Err(); err != nil {
+			break
 		}
-		switch p.Stage {
-		case "hashing":
-			cur.task.State = StateHashing
-		case "rapid_check":
-			cur.task.State = StateRapidCheck
-		case "uploading":
-			cur.task.State = StateUploading
-		case "completing":
-			cur.task.State = StateCompleting
+		res, err = q.backend.UploadFile(ctx, parentCID, fileName, localPath, func(p pan115.UploadProgress) {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			cur, exists := q.tasks[id]
+			if !exists || cur.task.State == StateCanceled {
+				return
+			}
+			switch p.Stage {
+			case "hashing":
+				cur.task.State = StateHashing
+			case "rapid_check":
+				cur.task.State = StateRapidCheck
+			case "uploading":
+				cur.task.State = StateUploading
+			case "completing":
+				cur.task.State = StateCompleting
+			}
+			if p.Total > 0 {
+				cur.task.Size = p.Total
+			}
+			cur.task.Uploaded = p.Uploaded
+			cur.task.SpeedBPS = p.SpeedBPS
+		})
+		if err == nil {
+			break
 		}
-		if p.Total > 0 {
-			cur.task.Size = p.Total
+		if errors.Is(err, context.Canceled) {
+			break
 		}
-		cur.task.Uploaded = p.Uploaded
-		cur.task.SpeedBPS = p.SpeedBPS
-	})
+		if attempt+1 < maxUploadAutoRetries && isRetryableUploadErr(err) {
+			backoff := time.Duration(1<<attempt) * time.Second
+			t := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				err = ctx.Err()
+			case <-q.done:
+				t.Stop()
+				err = context.Canceled
+			case <-t.C:
+			}
+			if err != nil && errors.Is(err, context.Canceled) {
+				break
+			}
+			continue
+		}
+		break
+	}
 
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -524,11 +672,16 @@ func (q *Queue) process(id string) {
 	}
 
 	if q.staging != nil && stagedID != "" {
-		if q.staging.MarkClean(stagedID, gen, res.FileID, res.PickCode) {
-			if q.onUploaded != nil && res.PickCode != "" && fileSize > 0 {
-				q.onUploaded(localPath, res.PickCode, fileSize)
+		// 先在仍持有 snapshot 引用保护时触发头尾分片沉淀（即使 MarkClean 触发 LRU 淘汰也不会删掉正在读的快照）。
+		if q.onUploaded != nil && res.PickCode != "" && fileSize > 0 {
+			if pinPath, pinSize, pinRel, ok := q.staging.OpenFileSnapshot(stagedID, gen); ok {
+				go func() {
+					defer pinRel()
+					q.onUploaded(pinPath, res.PickCode, pinSize)
+				}()
 			}
-		} else {
+		}
+		if !q.staging.MarkClean(stagedID, gen, res.FileID, res.PickCode) {
 			q.markCanceled(id, "文件已被新版本取代")
 			return
 		}
@@ -549,6 +702,7 @@ func (q *Queue) process(id string) {
 		cur.task.State = StateDone
 		cur.task.FinishedAt = time.Now()
 	}
+	q.trimHistoryLocked()
 	q.mu.Unlock()
 }
 
@@ -563,6 +717,7 @@ func (q *Queue) markCanceled(id, msg string) {
 		cur.task.SpeedBPS = 0
 		cur.task.FinishedAt = time.Now()
 	}
+	q.trimHistoryLocked()
 }
 
 func (q *Queue) markErr(id, stagedID string, gen uint64, msg string) {
@@ -577,18 +732,5 @@ func (q *Queue) markErr(id, stagedID string, gen uint64, msg string) {
 		cur.task.SpeedBPS = 0
 		cur.task.FinishedAt = time.Now()
 	}
-}
-
-func fileSHA1(p string) (string, int64, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", 0, err
-	}
-	defer f.Close()
-	h := sha1.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return "", 0, err
-	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
+	q.trimHistoryLocked()
 }

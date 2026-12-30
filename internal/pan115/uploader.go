@@ -146,6 +146,9 @@ func (u *DriverUploader) Configure(partSizeMB int, useInternalOSS bool) {
 		u.partSizeBytes = int64(partSizeMB) << 20
 	}
 	u.useInternalOSS = useInternalOSS
+	if u.drv != nil {
+		u.drv.UseInternalUpload = useInternalOSS
+	}
 }
 
 func (u *DriverUploader) cookie() string {
@@ -189,22 +192,36 @@ func (u *DriverUploader) driverClient() (*driver.Pan115Client, error) {
 		return nil, ErrAuthRequired
 	}
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	if u.drv != nil && u.cookieSnapshot == cookie {
-		return u.drv, nil
+		drv := u.drv
+		u.mu.Unlock()
+		return drv, nil
 	}
+	useInternal := u.useInternalOSS
+	u.mu.Unlock()
+
 	cr, err := parseCredentialLoose(cookie)
 	if err != nil {
 		return nil, err
 	}
 	c := driver.New(driver.UA(driver.UA115Browser))
-	c.UseInternalUpload = u.useInternalOSS
+	c.UseInternalUpload = useInternal
 	c.ImportCredential(cr)
 	if ok, err := c.UploadAvailable(); err != nil || !ok {
 		return nil, fmt.Errorf("获取 115 上传凭据失败: %w", err)
 	}
+
+	u.mu.Lock()
+	if u.drv != nil && u.cookieSnapshot == cookie {
+		drv := u.drv
+		u.mu.Unlock()
+		return drv, nil
+	}
+	c.UseInternalUpload = u.useInternalOSS
 	u.drv = c
 	u.cookieSnapshot = cookie
+	u.mu.Unlock()
+
 	u.tokenMu.Lock()
 	u.cachedToken = nil
 	u.tokenFetchedAt = time.Time{}
@@ -214,16 +231,22 @@ func (u *DriverUploader) driverClient() (*driver.Pan115Client, error) {
 
 func (u *DriverUploader) getOSSToken(drv *driver.Pan115Client, forceRefresh bool) (*driver.UploadOSSTokenResp, error) {
 	u.tokenMu.Lock()
-	defer u.tokenMu.Unlock()
 	if !forceRefresh && u.cachedToken != nil && time.Since(u.tokenFetchedAt) < stsRefreshWindow {
-		return u.cachedToken, nil
+		tok := u.cachedToken
+		u.tokenMu.Unlock()
+		return tok, nil
 	}
+	u.tokenMu.Unlock()
+
 	tok, err := u.getTokenFn(drv)
 	if err != nil {
 		return nil, err
 	}
+
+	u.tokenMu.Lock()
 	u.cachedToken = tok
 	u.tokenFetchedAt = time.Now()
+	u.tokenMu.Unlock()
 	return tok, nil
 }
 
@@ -410,9 +433,18 @@ func (u *DriverUploader) UploadFile(ctx context.Context, parentCID, fileName, lo
 				u.api.InvalidateDir(parentCID)
 				return res, fmt.Errorf("移出旧同名文件至回收站失败（新文件临时名 %s, ID=%s）: %w", uploadName, res.FileID, err)
 			}
-			if err := u.api.Rename(ctx, res.FileID, fileName); err != nil {
+			var renameErr error
+			for attempt := 0; attempt < 3; attempt++ {
+				if renameErr = u.api.Rename(ctx, parentCID, res.FileID, fileName); renameErr == nil {
+					break
+				}
+				if err := sleepWithCtx(ctx, time.Duration(attempt+1)*500*time.Millisecond); err != nil {
+					break
+				}
+			}
+			if renameErr != nil {
 				u.api.InvalidateDir(parentCID)
-				return res, fmt.Errorf("重命名新文件失败（新文件临时名 %s, ID=%s）: %w", uploadName, res.FileID, err)
+				return res, fmt.Errorf("重命名新文件失败（新文件临时名 %s, ID=%s）: %w", uploadName, res.FileID, renameErr)
 			}
 		}
 	}
@@ -422,14 +454,12 @@ func (u *DriverUploader) UploadFile(ctx context.Context, parentCID, fileName, lo
 }
 
 func (u *DriverUploader) findExistingRemoteFile(ctx context.Context, parentCID, fileName string) (string, error) {
-	entries, err := u.api.Raw().ListDir(ctx, parentCID)
+	e, ok, err := u.api.LookupEntry(ctx, parentCID, fileName)
 	if err != nil {
 		return "", err
 	}
-	for _, e := range entries {
-		if !e.IsDir && e.Name == fileName {
-			return e.ID, nil
-		}
+	if ok && !e.IsDir {
+		return e.ID, nil
 	}
 	return "", nil
 }
@@ -572,7 +602,10 @@ func (u *DriverUploader) uploadMultipartOSS(
 			buf := make([]byte, ch.Size)
 			n, rErr := f.ReadAt(buf, ch.Offset)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				prefCh <- prefetchedChunk{chunk: ch, err: rErr}
+				select {
+				case prefCh <- prefetchedChunk{chunk: ch, err: rErr}:
+				case <-prefetchCtx.Done():
+				}
 				return
 			}
 			select {

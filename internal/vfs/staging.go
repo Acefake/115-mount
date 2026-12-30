@@ -10,11 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Acefake/115-mount/internal/provider"
 )
+
+// ErrStagingFull 表示暂存区未上传脏数据已达到容量上限。
+var ErrStagingFull = errors.New("本地暂存区已满，请等待后台上传释放空间或调大暂存容量上限")
 
 // StagedState 描述本地暂存条目的同步生命周期状态。
 type StagedState string
@@ -25,6 +29,8 @@ const (
 	StagedUploading StagedState = "uploading"
 	StagedClean     StagedState = "clean"
 	StagedError     StagedState = "error"
+
+	manifestFlushDelay = 200 * time.Millisecond
 )
 
 // StagedEntry 描述一条由本地高速暂存盘托管的文件覆盖记录。
@@ -68,18 +74,27 @@ type stagingManifest struct {
 	Entries []*StagedEntry `json:"entries"`
 }
 
-// StagingStore 管理共享的本地高速写回暂存盘视图（FUSE、WebDAV 与上传队列共用）。
+// StagingStore 管理共享的本地高速写回暂存盘视图（FUSE、SMB3、WebDAV 与上传队列共用）。
+// 所有数据文件采用版本化路径 (<id>-g<gen>.dat) + 按路径引用计数延迟删除，
+// 保障 Windows 共享文件锁安全，并避免上传读与新版本写相互破坏。
 type StagingStore struct {
 	mu           sync.Mutex
 	dir          string
 	maxBytes     int64
 	byID         map[string]*StagedEntry
 	byKey        map[stageKey]*StagedEntry
+	pathRefs     map[string]int  // localPath -> 活跃只读快照/读句柄引用数
+	pendingDel   map[string]bool // 等待 pathRefs 归零后删除的旧版本文件路径
 	manifestPath string
 	evicting     bool
+
+	manifestMu    sync.Mutex
+	manifestDirty bool
+	manifestTimer *time.Timer
+	closed        bool
 }
 
-// NewStagingStore 初始化暂存目录并从 manifest.json 恢复未完成的写入条目。
+// NewStagingStore 初始化暂存目录、从 manifest.json 恢复未完成条目，并清理孤儿 .dat/.tmp 文件。
 func NewStagingStore(dir string, maxBytes int64) *StagingStore {
 	if dir == "" {
 		dir = filepath.Join(os.TempDir(), "115-mount-staging")
@@ -93,10 +108,29 @@ func NewStagingStore(dir string, maxBytes int64) *StagingStore {
 		maxBytes:     maxBytes,
 		byID:         make(map[string]*StagedEntry),
 		byKey:        make(map[stageKey]*StagedEntry),
+		pathRefs:     make(map[string]int),
+		pendingDel:   make(map[string]bool),
 		manifestPath: filepath.Join(dir, "manifest.json"),
 	}
 	s.loadManifest()
+	s.sweepOrphans()
 	return s
+}
+
+// Close 立即将防抖中的 manifest 刷盘并停止定时器。
+func (s *StagingStore) Close() {
+	s.mu.Lock()
+	s.closed = true
+	if s.manifestTimer != nil {
+		s.manifestTimer.Stop()
+		s.manifestTimer = nil
+	}
+	data := s.marshalManifestLocked()
+	s.manifestDirty = false
+	s.mu.Unlock()
+	if data != nil {
+		s.writeManifestFile(data)
+	}
 }
 
 // Dir 返回暂存目录路径。
@@ -127,6 +161,31 @@ func newStageID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	return fmt.Sprintf("st-%d-%s", time.Now().UnixMilli(), hex.EncodeToString(b))
+}
+
+func (s *StagingStore) versionedPath(id string, gen uint64) string {
+	return filepath.Join(s.dir, fmt.Sprintf("%s-g%d.dat", id, gen))
+}
+
+func (s *StagingStore) releasePathLocked(p string) string {
+	if p == "" {
+		return ""
+	}
+	if s.pathRefs[p] > 0 {
+		s.pendingDel[p] = true
+		return ""
+	}
+	delete(s.pendingDel, p)
+	return p
+}
+
+func removeFilesBestEffort(paths ...string) {
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		_ = os.Remove(p)
+	}
 }
 
 func (s *StagingStore) loadManifest() {
@@ -164,7 +223,6 @@ func (s *StagingStore) loadManifest() {
 			changed = true
 		}
 		if !e.Materialized && e.State != StagedClean {
-			// 未物化的 Lazy CoW 临时项无需恢复
 			_ = os.Remove(e.LocalPath)
 			changed = true
 			continue
@@ -173,11 +231,40 @@ func (s *StagingStore) loadManifest() {
 		s.byKey[stageKey{parentCID: e.ParentCID, name: e.Name}] = e
 	}
 	if changed {
-		s.saveManifestLocked()
+		s.flushManifestNowLocked()
 	}
 }
 
-func (s *StagingStore) saveManifestLocked() {
+// sweepOrphans 启动时清理不在 manifest 中的孤儿 .dat/.tmp 文件，防止异常退出后磁盘泄漏。
+func (s *StagingStore) sweepOrphans() {
+	active := make(map[string]struct{}, len(s.byID))
+	for _, e := range s.byID {
+		if e.LocalPath != "" {
+			active[filepath.Clean(e.LocalPath)] = struct{}{}
+		}
+	}
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if name == "manifest.json" {
+			continue
+		}
+		if strings.HasSuffix(name, ".tmp") || strings.HasSuffix(name, ".dat") {
+			full := filepath.Clean(filepath.Join(s.dir, name))
+			if _, ok := active[full]; !ok {
+				_ = os.Remove(full)
+			}
+		}
+	}
+}
+
+func (s *StagingStore) marshalManifestLocked() []byte {
 	entries := make([]*StagedEntry, 0, len(s.byID))
 	for _, e := range s.byID {
 		if e.Deleted {
@@ -188,14 +275,80 @@ func (s *StagingStore) saveManifestLocked() {
 	}
 	data, err := json.MarshalIndent(stagingManifest{Entries: entries}, "", "  ")
 	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func (s *StagingStore) writeManifestFile(data []byte) {
+	if len(data) == 0 {
 		return
 	}
-	tmp := s.manifestPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		_ = os.Remove(tmp)
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
+
+	tmpFile, err := os.CreateTemp(s.dir, "manifest-*.tmp")
+	if err != nil {
 		return
 	}
-	_ = os.Rename(tmp, s.manifestPath)
+	tmpName := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	// Windows 下并发杀软/读取扫描偶发短暂锁住 manifest.json，做 3 次短重试。
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmpName, s.manifestPath); renameErr == nil {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	_ = os.Remove(tmpName)
+}
+
+// scheduleManifestSaveLocked 防抖 200ms 异步落盘 manifest（高频元操作不再每次同步写 JSON）。
+func (s *StagingStore) scheduleManifestSaveLocked() {
+	if s.closed {
+		return
+	}
+	s.manifestDirty = true
+	if s.manifestTimer != nil {
+		return
+	}
+	s.manifestTimer = time.AfterFunc(manifestFlushDelay, func() {
+		s.mu.Lock()
+		s.manifestTimer = nil
+		if !s.manifestDirty {
+			s.mu.Unlock()
+			return
+		}
+		s.manifestDirty = false
+		data := s.marshalManifestLocked()
+		s.mu.Unlock()
+		if data != nil {
+			s.writeManifestFile(data)
+		}
+	})
+}
+
+// flushManifestNowLocked 在关键状态落点（启动恢复、CloseWriter/MarkUploading/MarkClean）立即落盘，
+// 确保进程崩溃后重启也能立即看到最新 manifest。
+func (s *StagingStore) flushManifestNowLocked() {
+	if s.manifestTimer != nil {
+		s.manifestTimer.Stop()
+		s.manifestTimer = nil
+	}
+	s.manifestDirty = false
+	data := s.marshalManifestLocked()
+	if data != nil {
+		s.writeManifestFile(data)
+	}
 }
 
 func cloneStaged(e *StagedEntry) StagedEntry {
@@ -267,43 +420,159 @@ func (s *StagingStore) ListDirty() []StagedEntry {
 	return out
 }
 
-// CreateOrReplace 创建新文件或打开覆盖写句柄（truncate=true 时立即清空为 0 字节并物化）。
+// checkCapacityForWriteLocked 检查未上传脏数据是否超过 maxBytes，必要时先同步淘汰 clean 热缓存。
+func (s *StagingStore) checkCapacityForWriteLocked(additionalBytes int64) (toRemove []string, err error) {
+	if s.maxBytes <= 0 {
+		return nil, nil
+	}
+	var dirtyTotal int64
+	var cleanTotal int64
+	var cleanCandidates []*StagedEntry
+	for _, e := range s.byID {
+		if e.Deleted || !e.Materialized {
+			continue
+		}
+		if e.State == StagedClean {
+			cleanTotal += e.Size
+			if e.OpenReaders == 0 && e.OpenWriters == 0 && s.pathRefs[e.LocalPath] == 0 {
+				cleanCandidates = append(cleanCandidates, e)
+			}
+		} else {
+			dirtyTotal += e.Size
+		}
+	}
+	if dirtyTotal+cleanTotal+additionalBytes > s.maxBytes && len(cleanCandidates) > 0 {
+		sort.Slice(cleanCandidates, func(i, j int) bool {
+			return cleanCandidates[i].LastAccessAt.Before(cleanCandidates[j].LastAccessAt)
+		})
+		total := dirtyTotal + cleanTotal + additionalBytes
+		for _, c := range cleanCandidates {
+			if total <= s.maxBytes {
+				break
+			}
+			total -= c.Size
+			if p := s.releasePathLocked(c.LocalPath); p != "" {
+				toRemove = append(toRemove, p)
+			}
+			delete(s.byID, c.ID)
+			k := stageKey{parentCID: c.ParentCID, name: c.Name}
+			if cur, ok := s.byKey[k]; ok && cur.ID == c.ID {
+				delete(s.byKey, k)
+			}
+		}
+	}
+	if dirtyTotal+additionalBytes > s.maxBytes {
+		return toRemove, ErrStagingFull
+	}
+	return toRemove, nil
+}
+
+// CreateOrReplace 创建新文件或打开覆盖写句柄（truncate=true 或旧路径正被只读快照/上传持有时自动分配新版本路径，避免破坏在途快照）。
 func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncate bool) (StagedEntry, error) {
 	parentCID = normalizeCID(parentCID)
 	now := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	evictPaths, capErr := s.checkCapacityForWriteLocked(0)
+	if capErr != nil {
+		s.mu.Unlock()
+		removeFilesBestEffort(evictPaths...)
+		return StagedEntry{}, capErr
+	}
 
 	k := stageKey{parentCID: parentCID, name: name}
 	existing, ok := s.byKey[k]
 	if ok && !existing.Deleted {
+		var oldToDelete string
+		needCoW := !truncate && existing.Materialized && (s.pathRefs[existing.LocalPath] > 0 || existing.State == StagedUploading)
 		if truncate {
-			f, err := os.OpenFile(existing.LocalPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+			nextGen := existing.Generation + 1
+			newPath := s.versionedPath(existing.ID, nextGen)
+			f, err := os.OpenFile(newPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 			if err != nil {
+				s.mu.Unlock()
+				removeFilesBestEffort(evictPaths...)
 				return StagedEntry{}, err
 			}
 			_ = f.Close()
+			oldPath := existing.LocalPath
+			existing.LocalPath = newPath
 			existing.Size = 0
 			existing.Materialized = true
 			existing.RemotePick = ""
-			existing.Generation++
+			existing.Generation = nextGen
 			existing.ModTime = now
 			existing.State = StagedWriting
 			existing.LastError = ""
+			if oldPath != newPath {
+				oldToDelete = s.releasePathLocked(oldPath)
+			}
+		} else if needCoW {
+			oldPath := existing.LocalPath
+			oldSize := existing.Size
+			nextGen := existing.Generation + 1
+			newPath := s.versionedPath(existing.ID, nextGen)
+			// 保护源路径在锁外复制期间不被删除
+			s.pathRefs[oldPath]++
+			s.mu.Unlock()
+
+			copyErr := copyFilePrefix(oldPath, newPath, oldSize)
+
+			s.mu.Lock()
+			if s.pathRefs[oldPath] > 0 {
+				s.pathRefs[oldPath]--
+			}
+			var deferredOld string
+			if s.pathRefs[oldPath] == 0 {
+				delete(s.pathRefs, oldPath)
+				if s.pendingDel[oldPath] {
+					delete(s.pendingDel, oldPath)
+					deferredOld = oldPath
+				}
+			}
+			if copyErr != nil {
+				s.mu.Unlock()
+				removeFilesBestEffort(append(evictPaths, newPath, deferredOld)...)
+				return StagedEntry{}, copyErr
+			}
+			cur, stillOK := s.byKey[k]
+			if !stillOK || cur.Deleted {
+				s.mu.Unlock()
+				removeFilesBestEffort(append(evictPaths, newPath, deferredOld)...)
+				return StagedEntry{}, ErrNotFound
+			}
+			existing = cur
+			if existing.LocalPath == oldPath {
+				existing.LocalPath = newPath
+				existing.Generation = nextGen
+				existing.State = StagedWriting
+				existing.ModTime = now
+				existing.LastError = ""
+				oldToDelete = s.releasePathLocked(oldPath)
+			} else {
+				_ = os.Remove(newPath)
+			}
+			if deferredOld != "" && deferredOld != oldToDelete {
+				evictPaths = append(evictPaths, deferredOld)
+			}
 		}
 		if remoteID != "" && existing.RemoteID == "" {
 			existing.RemoteID = remoteID
 		}
 		existing.OpenWriters++
 		existing.LastAccessAt = now
-		s.saveManifestLocked()
-		return cloneStaged(existing), nil
+		s.scheduleManifestSaveLocked()
+		cp := cloneStaged(existing)
+		s.mu.Unlock()
+		removeFilesBestEffort(append(evictPaths, oldToDelete)...)
+		return cp, nil
 	}
 
 	id := newStageID()
-	localPath := filepath.Join(s.dir, id+".dat")
+	localPath := s.versionedPath(id, 1)
 	f, err := os.OpenFile(localPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
+		s.mu.Unlock()
+		removeFilesBestEffort(evictPaths...)
 		return StagedEntry{}, err
 	}
 	_ = f.Close()
@@ -324,19 +593,81 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 	}
 	s.byID[id] = e
 	s.byKey[k] = e
-	s.saveManifestLocked()
-	return cloneStaged(e), nil
+	s.scheduleManifestSaveLocked()
+	cp := cloneStaged(e)
+	s.mu.Unlock()
+	removeFilesBestEffort(evictPaths...)
+	return cp, nil
 }
 
-// BeginLazyCopy 为远端已有文件注册惰性写时复制句柄；未发生真实写入前不会下载远端数据。
+// BeginLazyCopy 为远端已有文件注册惰性写时复制句柄；若已物化且正被快照/上传引用则先写时复制到新版本路径。
 func (s *StagingStore) BeginLazyCopy(parentCID, name string, remote provider.Entry) (StagedEntry, error) {
 	parentCID = normalizeCID(parentCID)
 	now := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	k := stageKey{parentCID: parentCID, name: name}
 	if existing, ok := s.byKey[k]; ok && !existing.Deleted {
+		if existing.Materialized && (s.pathRefs[existing.LocalPath] > 0 || existing.State == StagedUploading) {
+			oldPath := existing.LocalPath
+			oldSize := existing.Size
+			nextGen := existing.Generation + 1
+			newPath := s.versionedPath(existing.ID, nextGen)
+			s.pathRefs[oldPath]++
+			s.mu.Unlock()
+
+			copyErr := copyFilePrefix(oldPath, newPath, oldSize)
+
+			var toRemove []string
+			s.mu.Lock()
+			if s.pathRefs[oldPath] > 0 {
+				s.pathRefs[oldPath]--
+			}
+			if s.pathRefs[oldPath] == 0 {
+				delete(s.pathRefs, oldPath)
+				if s.pendingDel[oldPath] {
+					delete(s.pendingDel, oldPath)
+					toRemove = append(toRemove, oldPath)
+				}
+			}
+			if copyErr != nil {
+				s.mu.Unlock()
+				removeFilesBestEffort(append(toRemove, newPath)...)
+				return StagedEntry{}, copyErr
+			}
+			cur, stillOK := s.byKey[k]
+			if !stillOK || cur.Deleted {
+				s.mu.Unlock()
+				removeFilesBestEffort(append(toRemove, newPath)...)
+				return StagedEntry{}, ErrNotFound
+			}
+			existing = cur
+			if existing.LocalPath == oldPath {
+				existing.LocalPath = newPath
+				existing.Generation = nextGen
+				existing.State = StagedWriting
+				existing.ModTime = now
+				existing.LastError = ""
+				if p := s.releasePathLocked(oldPath); p != "" {
+					toRemove = append(toRemove, p)
+				}
+			} else {
+				toRemove = append(toRemove, newPath)
+			}
+			existing.OpenWriters++
+			existing.LastAccessAt = now
+			if existing.RemoteID == "" && remote.ID != "" {
+				existing.RemoteID = remote.ID
+			}
+			if existing.RemotePick == "" && remote.PickCode != "" {
+				existing.RemotePick = remote.PickCode
+			}
+			s.scheduleManifestSaveLocked()
+			cp := cloneStaged(existing)
+			s.mu.Unlock()
+			removeFilesBestEffort(toRemove...)
+			return cp, nil
+		}
 		existing.OpenWriters++
 		existing.LastAccessAt = now
 		if existing.RemoteID == "" && remote.ID != "" {
@@ -345,13 +676,16 @@ func (s *StagingStore) BeginLazyCopy(parentCID, name string, remote provider.Ent
 		if existing.RemotePick == "" && remote.PickCode != "" {
 			existing.RemotePick = remote.PickCode
 		}
-		return cloneStaged(existing), nil
+		cp := cloneStaged(existing)
+		s.mu.Unlock()
+		return cp, nil
 	}
 
 	id := newStageID()
-	localPath := filepath.Join(s.dir, id+".dat")
+	localPath := s.versionedPath(id, 0)
 	f, err := os.OpenFile(localPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		s.mu.Unlock()
 		return StagedEntry{}, err
 	}
 	_ = f.Close()
@@ -373,7 +707,9 @@ func (s *StagingStore) BeginLazyCopy(parentCID, name string, remote provider.Ent
 	}
 	s.byID[id] = e
 	s.byKey[k] = e
-	return cloneStaged(e), nil
+	cp := cloneStaged(e)
+	s.mu.Unlock()
+	return cp, nil
 }
 
 // ReplaceFromFile 用已经完整写入的本地临时文件原子替换目标暂存条目（避免 PUT 中途断连损坏现有文件）。
@@ -381,10 +717,16 @@ func (s *StagingStore) ReplaceFromFile(parentCID, name, remoteID, srcTempPath st
 	parentCID = normalizeCID(parentCID)
 	now := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	evictPaths, capErr := s.checkCapacityForWriteLocked(size)
+	if capErr != nil {
+		s.mu.Unlock()
+		removeFilesBestEffort(evictPaths...)
+		return StagedEntry{}, "", capErr
+	}
 
 	k := stageKey{parentCID: parentCID, name: name}
 	var replacedTaskID string
+	var oldToDelete string
 	if existing, ok := s.byKey[k]; ok && !existing.Deleted {
 		replacedTaskID = existing.UploadTaskID
 		if remoteID == "" {
@@ -393,13 +735,15 @@ func (s *StagingStore) ReplaceFromFile(parentCID, name, remoteID, srcTempPath st
 		existing.Deleted = true
 		if existing.OpenReaders == 0 && existing.OpenWriters == 0 {
 			delete(s.byID, existing.ID)
-			_ = os.Remove(existing.LocalPath)
+			oldToDelete = s.releasePathLocked(existing.LocalPath)
 		}
 	}
 
 	id := newStageID()
-	dstPath := filepath.Join(s.dir, id+".dat")
+	dstPath := s.versionedPath(id, 1)
 	if err := os.Rename(srcTempPath, dstPath); err != nil {
+		s.mu.Unlock()
+		removeFilesBestEffort(append(evictPaths, oldToDelete)...)
 		return StagedEntry{}, replacedTaskID, err
 	}
 	e := &StagedEntry{
@@ -417,8 +761,11 @@ func (s *StagingStore) ReplaceFromFile(parentCID, name, remoteID, srcTempPath st
 	}
 	s.byID[id] = e
 	s.byKey[k] = e
-	s.saveManifestLocked()
-	return cloneStaged(e), replacedTaskID, nil
+	s.flushManifestNowLocked()
+	cp := cloneStaged(e)
+	s.mu.Unlock()
+	removeFilesBestEffort(append(evictPaths, oldToDelete)...)
+	return cp, replacedTaskID, nil
 }
 
 // MarkMaterialized 标记 Lazy CoW 条目已成功从远端物化到本地文件。
@@ -432,7 +779,7 @@ func (s *StagingStore) MarkMaterialized(id string, size int64) (StagedEntry, boo
 	e.Materialized = true
 	e.Size = size
 	e.LastAccessAt = time.Now()
-	s.saveManifestLocked()
+	s.scheduleManifestSaveLocked()
 	return cloneStaged(e), true
 }
 
@@ -457,7 +804,7 @@ func (s *StagingStore) RecordWrite(id string, newSize int64) (StagedEntry, bool)
 	return cloneStaged(e), true
 }
 
-// RecordTruncate 截断暂存文件（若尚未物化则直接置为已物化并由调用方决定是否先拷贝前段）。
+// RecordTruncate 截断暂存文件；若当前路径正被只读快照/上传持有则自动写时复制到新版本路径。
 func (s *StagingStore) RecordTruncate(id string, size int64) (StagedEntry, error) {
 	if size < 0 {
 		return StagedEntry{}, errors.New("截断大小不能为负数")
@@ -469,34 +816,108 @@ func (s *StagingStore) RecordTruncate(id string, size int64) (StagedEntry, error
 		s.mu.Unlock()
 		return StagedEntry{}, ErrNotFound
 	}
-	localPath := e.LocalPath
+	curPath := e.LocalPath
+	needCopy := s.pathRefs[curPath] > 0 || e.State == StagedUploading
+	nextGen := e.Generation + 1
+	targetPath := curPath
+	if needCopy {
+		targetPath = s.versionedPath(e.ID, nextGen)
+		s.pathRefs[curPath]++
+	}
 	s.mu.Unlock()
 
-	f, err := os.OpenFile(localPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return StagedEntry{}, err
-	}
-	if err := f.Truncate(size); err != nil {
+	var copyErr error
+	if needCopy {
+		copyErr = copyFilePrefix(curPath, targetPath, size)
+	} else {
+		f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return StagedEntry{}, err
+		}
+		if err := f.Truncate(size); err != nil {
+			_ = f.Close()
+			return StagedEntry{}, err
+		}
 		_ = f.Close()
-		return StagedEntry{}, err
 	}
-	_ = f.Close()
 
+	var toRemove []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if needCopy {
+		if s.pathRefs[curPath] > 0 {
+			s.pathRefs[curPath]--
+		}
+		if s.pathRefs[curPath] == 0 {
+			delete(s.pathRefs, curPath)
+			if s.pendingDel[curPath] {
+				delete(s.pendingDel, curPath)
+				toRemove = append(toRemove, curPath)
+			}
+		}
+	}
+	if copyErr != nil {
+		s.mu.Unlock()
+		removeFilesBestEffort(append(toRemove, targetPath)...)
+		return StagedEntry{}, copyErr
+	}
 	e, ok = s.byID[id]
 	if !ok {
+		s.mu.Unlock()
+		if needCopy {
+			toRemove = append(toRemove, targetPath)
+		}
+		removeFilesBestEffort(toRemove...)
 		return StagedEntry{}, ErrNotFound
+	}
+	if needCopy && e.LocalPath != targetPath {
+		if old := s.releasePathLocked(e.LocalPath); old != "" {
+			toRemove = append(toRemove, old)
+		}
+		e.LocalPath = targetPath
 	}
 	e.Size = size
 	e.Materialized = true
-	e.State = StagedWriting
-	e.Generation++
+	if e.OpenWriters == 0 {
+		e.State = StagedDirty
+	} else {
+		e.State = StagedWriting
+	}
+	e.Generation = nextGen
 	e.ModTime = now
 	e.LastAccessAt = now
 	e.LastError = ""
-	s.saveManifestLocked()
-	return cloneStaged(e), nil
+	if e.OpenWriters == 0 {
+		s.flushManifestNowLocked()
+	} else {
+		s.scheduleManifestSaveLocked()
+	}
+	cp := cloneStaged(e)
+	s.mu.Unlock()
+	removeFilesBestEffort(toRemove...)
+	return cp, nil
+}
+
+func copyFilePrefix(srcPath, dstPath string, limit int64) error {
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	if limit == 0 {
+		return nil
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return dst.Truncate(limit)
+		}
+		return err
+	}
+	defer src.Close()
+	if _, err := io.CopyN(dst, src, limit); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return dst.Truncate(limit)
 }
 
 // SetModTime 更新暂存条目修改时间。
@@ -526,30 +947,28 @@ func (s *StagingStore) CloseWriter(id string) (entry StagedEntry, needUpload boo
 	}
 	e.LastAccessAt = now
 	if e.Deleted {
+		var removePath string
 		if e.OpenWriters == 0 && e.OpenReaders == 0 {
-			localPath := e.LocalPath
+			removePath = s.releasePathLocked(e.LocalPath)
 			delete(s.byID, id)
-			s.mu.Unlock()
-			_ = os.Remove(localPath)
-			return StagedEntry{}, false
 		}
 		cp := cloneStaged(e)
 		s.mu.Unlock()
+		removeFilesBestEffort(removePath)
 		return cp, false
 	}
 
 	// Lazy CoW 打开但从未实际写入/截断：直接释放占位项，不触发上传。
 	if !e.Materialized && e.Generation == 0 {
+		var removePath string
 		if e.OpenWriters == 0 && e.OpenReaders == 0 {
 			delete(s.byID, id)
 			delete(s.byKey, stageKey{parentCID: e.ParentCID, name: e.Name})
-			localPath := e.LocalPath
-			s.mu.Unlock()
-			_ = os.Remove(localPath)
-			return StagedEntry{}, false
+			removePath = s.releasePathLocked(e.LocalPath)
 		}
 		cp := cloneStaged(e)
 		s.mu.Unlock()
+		removeFilesBestEffort(removePath)
 		return cp, false
 	}
 
@@ -559,59 +978,104 @@ func (s *StagingStore) CloseWriter(id string) (entry StagedEntry, needUpload boo
 	if e.OpenWriters == 0 && e.State == StagedWriting {
 		e.State = StagedDirty
 		needUpload = true
-		s.saveManifestLocked()
+		s.flushManifestNowLocked()
 	}
 	cp := cloneStaged(e)
 	s.mu.Unlock()
 	return cp, needUpload
 }
 
-// OpenReader 增加读句柄引用，防止本地热缓存文件在读取中被 LRU 淘汰。
-func (s *StagingStore) OpenReader(id string) (StagedEntry, bool) {
+// OpenFileSnapshot 为后台上传器或 PinHeadTailAsync 锁定一个不可变的本地路径引用，
+// 防止在上传或沉淀头尾分片期间文件被 LRU 淘汰、覆写或延迟删除；调用方必须调用返回的 release 函数。
+func (s *StagingStore) OpenFileSnapshot(id string, expectedGen uint64) (localPath string, size int64, release func(), ok bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.byID[id]
-	if !ok || e.Deleted || !e.Materialized {
-		return StagedEntry{}, false
+	e, exists := s.byID[id]
+	if !exists || e.Deleted || !e.Materialized {
+		s.mu.Unlock()
+		return "", 0, nil, false
 	}
+	if expectedGen != 0 && e.Generation != expectedGen {
+		s.mu.Unlock()
+		return "", 0, nil, false
+	}
+	p := e.LocalPath
+	sz := e.Size
 	e.OpenReaders++
+	s.pathRefs[p]++
 	e.LastAccessAt = time.Now()
-	return cloneStaged(e), true
+	s.mu.Unlock()
+
+	var once sync.Once
+	rel := func() {
+		once.Do(func() {
+			s.releaseSnapshotRef(id, p)
+		})
+	}
+	return p, sz, rel, true
 }
 
-// CloseReader 释放读句柄引用。
-func (s *StagingStore) CloseReader(id string) {
+func (s *StagingStore) releaseSnapshotRef(id, p string) {
+	var toRemove string
 	s.mu.Lock()
-	e, ok := s.byID[id]
-	if !ok {
-		s.mu.Unlock()
-		return
+	if s.pathRefs[p] > 0 {
+		s.pathRefs[p]--
 	}
-	if e.OpenReaders > 0 {
-		e.OpenReaders--
+	if s.pathRefs[p] == 0 {
+		delete(s.pathRefs, p)
+		if s.pendingDel[p] {
+			delete(s.pendingDel, p)
+			toRemove = p
+		}
 	}
-	e.LastAccessAt = time.Now()
-	if e.Deleted && e.OpenReaders == 0 && e.OpenWriters == 0 {
-		localPath := e.LocalPath
-		delete(s.byID, id)
-		s.mu.Unlock()
-		_ = os.Remove(localPath)
-		return
+	if e, ok := s.byID[id]; ok {
+		if e.OpenReaders > 0 {
+			e.OpenReaders--
+		}
+		e.LastAccessAt = time.Now()
+		if e.Deleted && e.OpenReaders == 0 && e.OpenWriters == 0 {
+			delete(s.byID, id)
+			if extra := s.releasePathLocked(e.LocalPath); extra != "" && extra != toRemove {
+				s.mu.Unlock()
+				removeFilesBestEffort(toRemove, extra)
+				return
+			}
+		}
 	}
 	s.mu.Unlock()
+	removeFilesBestEffort(toRemove)
+}
+
+// OpenReader 增加读句柄引用并绑定当前版本路径，防止本地热缓存文件在读取中被 LRU 淘汰或在版本切换后释放错路径。
+func (s *StagingStore) OpenReader(id string) (entry StagedEntry, release func(), ok bool) {
+	s.mu.Lock()
+	e, exists := s.byID[id]
+	if !exists || e.Deleted || !e.Materialized {
+		s.mu.Unlock()
+		return StagedEntry{}, nil, false
+	}
+	p := e.LocalPath
+	e.OpenReaders++
+	s.pathRefs[p]++
+	e.LastAccessAt = time.Now()
+	cp := cloneStaged(e)
+	s.mu.Unlock()
+
+	var once sync.Once
+	rel := func() {
+		once.Do(func() {
+			s.releaseSnapshotRef(id, p)
+		})
+	}
+	return cp, rel, true
 }
 
 // ReadAt 直接从已物化的本地 SSD 暂存文件按偏移读取。
 func (s *StagingStore) ReadAt(id string, dst []byte, offset int64) (int, error) {
-	s.mu.Lock()
-	e, ok := s.byID[id]
-	if !ok || e.Deleted || !e.Materialized {
-		s.mu.Unlock()
+	localPath, _, release, ok := s.OpenFileSnapshot(id, 0)
+	if !ok {
 		return 0, ErrNotFound
 	}
-	localPath := e.LocalPath
-	e.LastAccessAt = time.Now()
-	s.mu.Unlock()
+	defer release()
 
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -632,14 +1096,17 @@ func (s *StagingStore) Rename(srcParentCID, srcName, dstParentCID, dstName, dstR
 	srcKey := stageKey{parentCID: srcParentCID, name: srcName}
 	dstKey := stageKey{parentCID: dstParentCID, name: dstName}
 
+	var toRemove string
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	src, exists := s.byKey[srcKey]
 	if !exists || src.Deleted {
+		s.mu.Unlock()
 		return StagedEntry{}, "", false
 	}
 	if srcKey == dstKey {
-		return cloneStaged(src), "", true
+		cp := cloneStaged(src)
+		s.mu.Unlock()
+		return cp, "", true
 	}
 
 	prevRemoteID := dstRemoteID
@@ -653,16 +1120,14 @@ func (s *StagingStore) Rename(srcParentCID, srcName, dstParentCID, dstName, dstR
 		dst.Deleted = true
 		if dst.OpenReaders == 0 && dst.OpenWriters == 0 {
 			delete(s.byID, dst.ID)
-			_ = os.Remove(dst.LocalPath)
+			toRemove = s.releasePathLocked(dst.LocalPath)
 		}
 	}
 
 	delete(s.byKey, srcKey)
 	src.ParentCID = dstParentCID
 	src.Name = dstName
-	if prevRemoteID != "" {
-		src.RemoteID = prevRemoteID
-	}
+	src.RemoteID = prevRemoteID
 	src.RemotePick = ""
 	src.Generation++
 	src.ModTime = time.Now()
@@ -671,11 +1136,14 @@ func (s *StagingStore) Rename(srcParentCID, srcName, dstParentCID, dstName, dstR
 		src.State = StagedDirty
 	}
 	s.byKey[dstKey] = src
-	s.saveManifestLocked()
-	return cloneStaged(src), replacedTaskID, true
+	s.scheduleManifestSaveLocked()
+	cp := cloneStaged(src)
+	s.mu.Unlock()
+	removeFilesBestEffort(toRemove)
+	return cp, replacedTaskID, true
 }
 
-// Remove 移除暂存视图中的条目（若还有句柄打开则延迟物理删除）。
+// Remove 移除暂存视图中的条目（若还有句柄或上传快照打开则延迟物理删除）。
 func (s *StagingStore) Remove(parentCID, name string) (StagedEntry, bool) {
 	parentCID = normalizeCID(parentCID)
 	k := stageKey{parentCID: parentCID, name: name}
@@ -691,14 +1159,40 @@ func (s *StagingStore) Remove(parentCID, name string) (StagedEntry, bool) {
 	var removePath string
 	if e.OpenReaders == 0 && e.OpenWriters == 0 {
 		delete(s.byID, e.ID)
-		removePath = e.LocalPath
+		removePath = s.releasePathLocked(e.LocalPath)
 	}
-	s.saveManifestLocked()
+	s.scheduleManifestSaveLocked()
 	s.mu.Unlock()
-	if removePath != "" {
-		_ = os.Remove(removePath)
-	}
+	removeFilesBestEffort(removePath)
 	return cp, true
+}
+
+// RemoveByParentCID 在目录被删除时级联清理该目录下所有暂存条目，返回被清理的条目列表以便取消在途上传。
+func (s *StagingStore) RemoveByParentCID(parentCID string) []StagedEntry {
+	parentCID = normalizeCID(parentCID)
+	s.mu.Lock()
+	var removed []StagedEntry
+	var removePaths []string
+	for k, e := range s.byKey {
+		if k.parentCID != parentCID {
+			continue
+		}
+		removed = append(removed, cloneStaged(e))
+		delete(s.byKey, k)
+		e.Deleted = true
+		if e.OpenReaders == 0 && e.OpenWriters == 0 {
+			delete(s.byID, e.ID)
+			if p := s.releasePathLocked(e.LocalPath); p != "" {
+				removePaths = append(removePaths, p)
+			}
+		}
+	}
+	if len(removed) > 0 {
+		s.scheduleManifestSaveLocked()
+	}
+	s.mu.Unlock()
+	removeFilesBestEffort(removePaths...)
+	return removed
 }
 
 // MarkUploading 标记某一代暂存文件开始上传。
@@ -712,7 +1206,7 @@ func (s *StagingStore) MarkUploading(id string, gen uint64, taskID string) bool 
 	e.State = StagedUploading
 	e.UploadTaskID = taskID
 	e.LastError = ""
-	s.saveManifestLocked()
+	s.flushManifestNowLocked()
 	return true
 }
 
@@ -729,7 +1223,7 @@ func (s *StagingStore) MarkClean(id string, gen uint64, remoteID, remotePick str
 	e.RemotePick = remotePick
 	e.LastError = ""
 	e.LastAccessAt = time.Now()
-	s.saveManifestLocked()
+	s.flushManifestNowLocked()
 	s.mu.Unlock()
 	s.EvictIfNeeded()
 	return true
@@ -745,7 +1239,7 @@ func (s *StagingStore) MarkDirty(id string, gen uint64) bool {
 	}
 	if e.OpenWriters == 0 {
 		e.State = StagedDirty
-		s.saveManifestLocked()
+		s.scheduleManifestSaveLocked()
 	}
 	return true
 }
@@ -760,11 +1254,11 @@ func (s *StagingStore) MarkError(id string, gen uint64, msg string) bool {
 	}
 	e.State = StagedError
 	e.LastError = msg
-	s.saveManifestLocked()
+	s.scheduleManifestSaveLocked()
 	return true
 }
 
-// EvictIfNeeded 按 LRU 仅淘汰无活跃句柄占用的 clean 热缓存条目至上限 85%。
+// EvictIfNeeded 按 LRU 仅淘汰无活跃句柄或快照引用的 clean 热缓存条目至上限 85%。
 func (s *StagingStore) EvictIfNeeded() {
 	s.mu.Lock()
 	if s.maxBytes <= 0 || s.evicting {
@@ -778,7 +1272,7 @@ func (s *StagingStore) EvictIfNeeded() {
 			continue
 		}
 		total += e.Size
-		if e.State == StagedClean && e.OpenReaders == 0 && e.OpenWriters == 0 {
+		if e.State == StagedClean && e.OpenReaders == 0 && e.OpenWriters == 0 && s.pathRefs[e.LocalPath] == 0 {
 			candidates = append(candidates, e)
 		}
 	}
@@ -797,7 +1291,9 @@ func (s *StagingStore) EvictIfNeeded() {
 			break
 		}
 		total -= e.Size
-		toRemove = append(toRemove, e.LocalPath)
+		if p := s.releasePathLocked(e.LocalPath); p != "" {
+			toRemove = append(toRemove, p)
+		}
 		delete(s.byID, e.ID)
 		k := stageKey{parentCID: e.ParentCID, name: e.Name}
 		if cur, ok := s.byKey[k]; ok && cur.ID == e.ID {
@@ -805,14 +1301,12 @@ func (s *StagingStore) EvictIfNeeded() {
 		}
 	}
 	if len(toRemove) > 0 {
-		s.saveManifestLocked()
+		s.scheduleManifestSaveLocked()
 	}
 	s.evicting = false
 	s.mu.Unlock()
 
-	for _, p := range toRemove {
-		_ = os.Remove(p)
-	}
+	removeFilesBestEffort(toRemove...)
 }
 
 // Stats 返回暂存热缓存统计指标。

@@ -236,7 +236,7 @@ func (s *Server) getCachedSpace(cookie string) *pan115.SpaceInfo {
 		go func(myGen uint64) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			sp, err := s.d.Pan.Raw().Space(ctx)
+			sp, err := s.d.Pan.Space(ctx)
 			s.spaceMu.Lock()
 			defer s.spaceMu.Unlock()
 			if s.spaceGen != myGen {
@@ -950,24 +950,47 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "缺少 pickCode", http.StatusBadRequest)
 		return
 	}
-	dlURL, err := s.d.Pan.DownloadURL(r.Context(), pickCode, false)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
+	streamClient := s.d.Pan.Raw().StreamClient()
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		target, err := s.d.Pan.DownloadURL(r.Context(), pickCode, attempt > 0)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, target.URL, nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for k, vals := range target.Headers {
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		if req.Header.Get("User-Agent") == "" {
+			req.Header.Set("User-Agent", pan115.DefaultUA)
+		}
+		if target.Headers == nil && req.Header.Get("Referer") == "" {
+			req.Header.Set("Referer", pan115.DefaultRef)
+		}
+		if rng := r.Header.Get("Range"); rng != "" {
+			req.Header.Set("Range", rng)
+		}
+		resp, err = streamClient.Do(req)
+		if err != nil {
+			http.Error(w, "上游直链读取失败", http.StatusBadGateway)
+			return
+		}
+		if attempt == 0 && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone) {
+			_ = resp.Body.Close()
+			s.d.Pan.InvalidateURL(pickCode)
+			continue
+		}
+		break
 	}
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, dlURL, nil)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	req.Header.Set("User-Agent", pan115.DefaultUA)
-	req.Header.Set("Referer", pan115.DefaultRef)
-	if rng := r.Header.Get("Range"); rng != "" {
-		req.Header.Set("Range", rng)
-	}
-	resp, err := s.d.Pan.Raw().StreamClient().Do(req)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+	if resp == nil {
+		http.Error(w, "上游直链读取失败", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()

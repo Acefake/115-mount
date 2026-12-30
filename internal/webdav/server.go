@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -285,17 +286,17 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request, rel string) 
 					return
 				}
 				var dstRemoteID string
-				if entries, lErr := s.fs.API().ListDir(r.Context(), newParent.Entry.ID); lErr == nil {
-					for _, e := range entries {
-						if !e.IsDir && e.Name == newName {
-							dstRemoteID = e.ID
-							break
-						}
-					}
+				if e, found, lErr := s.fs.API().LookupEntry(r.Context(), newParent.Entry.ID, newName); lErr == nil && found && !e.IsDir {
+					dstRemoteID = e.ID
 				}
+				oldRemoteID := se.RemoteID
 				oldTaskID := se.UploadTaskID
 				renamed, replacedTaskID, renOK := st.Rename(oldParent.Entry.ID, oldName, newParent.Entry.ID, newName, dstRemoteID)
 				if renOK {
+					// 若原脏文件之前有远端同名版本且与目标远端不同，删除旧远端避免重命名后旧名复活。
+					if oldRemoteID != "" && !strings.HasPrefix(oldRemoteID, "staged:") && oldRemoteID != dstRemoteID {
+						_ = s.fs.API().Delete(r.Context(), oldParent.Entry.ID, oldRemoteID)
+					}
 					if s.uploads != nil {
 						s.uploads.CancelByStagedID(renamed.ID)
 						if oldTaskID != "" {
@@ -312,6 +313,10 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request, rel string) 
 					return
 				}
 			}
+			// 远端文件移动覆盖了一个本地暂存目标：先清理目标暂存并取消其上传。
+			if dstStaged, ok := st.Remove(newParent.Entry.ID, newName); ok && s.uploads != nil {
+				s.uploads.CancelByStagedID(dstStaged.ID)
+			}
 		}
 	}
 	if err := s.writableFS().RenameOrMove(r.Context(), rel, dstRel); err != nil {
@@ -323,6 +328,13 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request, rel string) 
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, rel string) {
 	if st := s.fs.Staging(); st != nil {
+		if targetNode, nErr := s.fs.Resolve(r.Context(), rel); nErr == nil && targetNode.Entry.IsDir {
+			for _, child := range st.RemoveByParentCID(targetNode.Entry.ID) {
+				if s.uploads != nil {
+					s.uploads.CancelByStagedID(child.ID)
+				}
+			}
+		}
 		if parent, err := s.fs.Resolve(r.Context(), path.Dir(rel)); err == nil && parent.Entry.IsDir {
 			name := path.Base(rel)
 			if se, ok := st.Remove(parent.Entry.ID, name); ok {
@@ -330,16 +342,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, rel string
 					s.uploads.CancelByStagedID(se.ID)
 				}
 				if se.RemoteID == "" || strings.HasPrefix(se.RemoteID, "staged:") {
-					remoteExists := false
-					if entries, lErr := s.fs.API().ListDir(r.Context(), parent.Entry.ID); lErr == nil {
-						for _, e := range entries {
-							if !e.IsDir && e.Name == name {
-								remoteExists = true
-								break
-							}
-						}
-					}
-					if !remoteExists {
+					if _, remoteExists, lErr := s.fs.API().LookupEntry(r.Context(), parent.Entry.ID, name); lErr == nil && !remoteExists {
 						w.WriteHeader(http.StatusNoContent)
 						return
 					}
@@ -451,22 +454,9 @@ type davResourceType struct {
 	Collection *struct{} `xml:"D:collection,omitempty"`
 }
 
-// isOSProbePath 识别 Windows/macOS 资源管理器频繁探测的虚拟元数据文件，
-// 直接返回 404 避免在冷启动或异常时反复穿透到 115 接口。
+// isOSProbePath 复用 vfs.IsOSProbePath 统一短路 OS 虚拟探测文件。
 func isOSProbePath(rel string) bool {
-	if rel == "/" {
-		return false
-	}
-	base := strings.ToLower(path.Base(rel))
-	if strings.HasPrefix(base, "._") {
-		return true
-	}
-	switch base {
-	case "desktop.ini", "autorun.inf", "thumbs.db", ".ds_store", ".spotlight-v100", ".trashes", ".fseventsd":
-		return true
-	default:
-		return false
-	}
+	return vfs.IsOSProbePath(rel)
 }
 
 func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, rel string) {
@@ -488,7 +478,7 @@ func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, rel stri
 
 	resps := []davResponse{s.entryResponse(node.Path, node.Entry)}
 	if node.Entry.IsDir && depth != "0" {
-		children, err := s.fs.List(ctx, node.Path)
+		children, err := s.fs.ListNode(ctx, node)
 		if err != nil {
 			s.writeErr(w, err)
 			return
@@ -567,6 +557,17 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, rel string) {
 		return
 	}
 	entry := node.Entry
+	// 对非条件且 Range 合法的非空 GET 请求预检目标起始分片（沉淀至 L1 且不触发顺序预读），
+	// 避免远端取链/403 失败时 http.ServeContent 已写出 200/206 却静默返回 0 字节空响应。
+	if r.Method == http.MethodGet && entry.Size > 0 &&
+		r.Header.Get("If-Modified-Since") == "" && r.Header.Get("If-None-Match") == "" {
+		if probeOff, ok := parseRangeProbeOffset(r.Header.Get("Range"), entry.Size); ok {
+			if err := s.fs.ProbeAtNode(ctx, node, probeOff); err != nil {
+				s.writeErr(w, err)
+				return
+			}
+		}
+	}
 	if ct := mime.TypeByExtension(path.Ext(entry.Name)); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	} else {
@@ -577,8 +578,58 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, rel string) {
 		ctx:  ctx,
 		fs:   s.fs,
 		node: node,
+		onErr: func(err error) {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			s.logErrorThrottled("[webdav] 读取文件 %s 失败: %v", rel, err)
+		},
 	}
 	http.ServeContent(w, r, entry.Name, entry.ModTime, seeker)
+}
+
+func parseRangeProbeOffset(rangeHdr string, size int64) (int64, bool) {
+	if size <= 0 {
+		return 0, false
+	}
+	rangeHdr = strings.TrimSpace(rangeHdr)
+	if rangeHdr == "" {
+		return 0, true
+	}
+	if !strings.HasPrefix(rangeHdr, "bytes=") {
+		return 0, false
+	}
+	spec := strings.TrimPrefix(rangeHdr, "bytes=")
+	if idx := strings.IndexByte(spec, ','); idx >= 0 {
+		spec = spec[:idx]
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash < 0 {
+		return 0, false
+	}
+	startStr := strings.TrimSpace(spec[:dash])
+	endStr := strings.TrimSpace(spec[dash+1:])
+	if startStr == "" {
+		suffix, err := strconv.ParseInt(endStr, 10, 64)
+		if err != nil || suffix <= 0 {
+			return 0, false
+		}
+		if suffix >= size {
+			return 0, true
+		}
+		return size - suffix, true
+	}
+	start, err := strconv.ParseInt(startStr, 10, 64)
+	if err != nil || start < 0 || start >= size {
+		return 0, false
+	}
+	if endStr != "" {
+		end, err := strconv.ParseInt(endStr, 10, 64)
+		if err != nil || end < start {
+			return 0, false
+		}
+	}
+	return start, true
 }
 
 func (s *Server) logErrorThrottled(format string, args ...any) {
@@ -630,6 +681,7 @@ type vfsReadSeeker struct {
 	fs     *vfs.FS
 	node   vfs.Node
 	offset int64
+	onErr  func(error)
 }
 
 func (v *vfsReadSeeker) Read(p []byte) (int, error) {
@@ -639,6 +691,9 @@ func (v *vfsReadSeeker) Read(p []byte) (int, error) {
 	n, err := v.fs.ReadAtNode(v.ctx, v.node, p, v.offset)
 	v.offset += int64(n)
 	if err != nil {
+		if !errors.Is(err, io.EOF) && v.onErr != nil {
+			v.onErr(err)
+		}
 		return n, err
 	}
 	if n == 0 && v.offset >= v.node.Entry.Size {

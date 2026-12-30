@@ -114,8 +114,8 @@ func tryMountWebDAVFallback(m *Manager, spec Spec) (activeMount, error) {
 		}
 	}()
 
-	// 若上次进程异常退出残留了本程序的回环映射（\\127.0.0.1@...\m\... 或旧版 \\localhost@...\m\...），先自动清理，避免报“本地设备名已在使用”。
-	cleanupStaleLoopbackMapping(drive)
+	// 若上次进程异常退出残留了本程序的回环映射（\\127.0.0.1@...\m\... 或同名回环 SMB 共享），先自动清理，避免报“本地设备名已在使用”。
+	cleanupStaleLoopbackMapping(drive, volName)
 
 	// 直接使用 127.0.0.1:<port> 触发 Windows 内置 Microsoft-WebDAV-MiniRedir：
 	// 规避 localhost 优先尝试 IPv6 ::1 导致每次建连 2s 超时卡顿，且本地匿名访问不触发 BasicAuth 提权。
@@ -193,19 +193,25 @@ func cleanupDriveLabelKeys(keys ...string) {
 	}
 }
 
-func isStaleLoopbackMappingOutput(out string) bool {
+func isStaleLoopbackMappingOutput(out, volName string) bool {
 	lower := strings.ToLower(out)
-	return (strings.Contains(lower, `\\127.0.0.1@`) || strings.Contains(lower, `\\localhost@`)) && strings.Contains(lower, `\m\`)
+	if (strings.Contains(lower, `\\127.0.0.1@`) || strings.Contains(lower, `\\localhost@`)) && strings.Contains(lower, `\m\`) {
+		return true
+	}
+	if volName != "" && strings.Contains(lower, `\\127.0.0.1\`+strings.ToLower(volName)) {
+		return true
+	}
+	return strings.Contains(lower, `\\127.0.0.1\ym-drive`)
 }
 
-func cleanupStaleLoopbackMapping(drive string) {
+func cleanupStaleLoopbackMapping(drive, volName string) {
 	qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer qCancel()
 	out, err := newHiddenNetUseCmdContext(qCtx, "use", drive).CombinedOutput()
 	if err != nil {
 		return
 	}
-	if isStaleLoopbackMappingOutput(string(out)) {
+	if isStaleLoopbackMappingOutput(string(out), volName) {
 		dCtx, dCancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer dCancel()
 		_ = newHiddenNetUseCmdContext(dCtx, "use", drive, "/delete", "/y").Run()

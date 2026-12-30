@@ -3,11 +3,18 @@ package provider
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 )
 
 // ErrUnsupported 表示当前存储驱动不支持该操作。
 var ErrUnsupported = errors.New("当前存储驱动不支持此操作")
+
+// DownloadTarget 描述一次文件直链下载的目标地址及必带请求头（如 115 CDN 绑定的 UA 与 Cookie）。
+type DownloadTarget struct {
+	URL     string
+	Headers http.Header
+}
 
 // Entry 表示远端存储中的一个文件或文件夹。
 type Entry struct {
@@ -52,15 +59,17 @@ func PriorityFromContext(ctx context.Context) Priority {
 // Provider 定义统一的网盘/远程存储后端接口，方便扩展 115 以外的存储源。
 type Provider interface {
 	ListDir(ctx context.Context, dirID string) ([]Entry, error)
-	DownloadURL(ctx context.Context, pickCode string, forceRefresh bool) (string, error)
+	// LookupEntry 在目录 dirID 中按名称 O(1) 查表，避免拷贝整目录切片。
+	LookupEntry(ctx context.Context, dirID, name string) (Entry, bool, error)
+	DownloadURL(ctx context.Context, pickCode string, forceRefresh bool) (DownloadTarget, error)
 	InvalidateURL(pickCode string)
 	InvalidateDir(dirID string)
 	Space(ctx context.Context) (SpaceInfo, error)
 
-	// 可选写操作
+	// 可选写操作（Rename/Move 携带父目录 ID 以支持精准局部缓存失效）
 	Mkdir(ctx context.Context, parentID, name string) (string, error)
-	Rename(ctx context.Context, entryID, newName string) error
-	Move(ctx context.Context, entryID, targetParentID string) error
+	Rename(ctx context.Context, parentID, entryID, newName string) error
+	Move(ctx context.Context, oldParentID, entryID, targetParentID string) error
 	Delete(ctx context.Context, parentID, entryID string) error
 
 	ClearCache()

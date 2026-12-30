@@ -18,17 +18,25 @@ type fakeProvider struct {
 func (f *fakeProvider) ListDir(_ context.Context, dirID string) ([]provider.Entry, error) {
 	return append([]provider.Entry(nil), f.dirs[dirID]...), nil
 }
-func (f *fakeProvider) DownloadURL(context.Context, string, bool) (string, error) {
-	return "", errors.New("unused")
+func (f *fakeProvider) LookupEntry(_ context.Context, dirID, name string) (provider.Entry, bool, error) {
+	for _, e := range f.dirs[dirID] {
+		if e.Name == name {
+			return e, true, nil
+		}
+	}
+	return provider.Entry{}, false, nil
 }
-func (f *fakeProvider) InvalidateURL(string)                         {}
-func (f *fakeProvider) InvalidateDir(string)                         {}
+func (f *fakeProvider) DownloadURL(context.Context, string, bool) (provider.DownloadTarget, error) {
+	return provider.DownloadTarget{}, errors.New("unused")
+}
+func (f *fakeProvider) InvalidateURL(string) {}
+func (f *fakeProvider) InvalidateDir(string) {}
 func (f *fakeProvider) Space(context.Context) (provider.SpaceInfo, error) {
 	return provider.SpaceInfo{}, nil
 }
 func (f *fakeProvider) Mkdir(context.Context, string, string) (string, error) { return "", nil }
-func (f *fakeProvider) Rename(context.Context, string, string) error          { return nil }
-func (f *fakeProvider) Move(context.Context, string, string) error            { return nil }
+func (f *fakeProvider) Rename(context.Context, string, string, string) error  { return nil }
+func (f *fakeProvider) Move(context.Context, string, string, string) error    { return nil }
 func (f *fakeProvider) Delete(context.Context, string, string) error          { return nil }
 func (f *fakeProvider) ClearCache()                                           {}
 func (f *fakeProvider) Stats() (int, int)                                     { return 0, 0 }
@@ -95,7 +103,8 @@ func TestStagingStore_EvictProtectsDirtyAndOpenHandles(t *testing.T) {
 	e2, _ = st.RecordWrite(e2.ID, 100)
 	e2, _ = st.CloseWriter(e2.ID)
 	st.MarkClean(e2.ID, e2.Generation, "r2", "p2")
-	if _, ok := st.OpenReader(e2.ID); !ok {
+	_, releaseReader, ok := st.OpenReader(e2.ID)
+	if !ok {
 		t.Fatalf("OpenReader failed")
 	}
 
@@ -116,7 +125,7 @@ func TestStagingStore_EvictProtectsDirtyAndOpenHandles(t *testing.T) {
 	if _, ok := st.Lookup("0", "dirty.bin"); !ok {
 		t.Fatalf("expected dirty entry to survive eviction")
 	}
-	st.CloseReader(e2.ID)
+	releaseReader()
 }
 
 func TestStagingStore_OverlayAndRename(t *testing.T) {
@@ -202,5 +211,142 @@ func TestStagingStore_NoOpOpenCleanDoesNotReupload(t *testing.T) {
 	closed, needUpload := st.CloseWriter(reopened.ID)
 	if needUpload || closed.State != StagedClean {
 		t.Fatalf("no-op reopen must not re-upload: need=%v state=%s", needUpload, closed.State)
+	}
+}
+
+func TestStagingStore_VersionedSnapshotIsolationAndOrphanSweep(t *testing.T) {
+	dir := t.TempDir()
+	// 预先放一个孤儿文件，启动时应被清理。
+	orphan := dir + string(os.PathSeparator) + "orphan-old.dat"
+	if err := os.WriteFile(orphan, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := NewStagingStore(dir, 1024*1024)
+	defer st.Close()
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan file to be swept on startup")
+	}
+
+	// 写入版本 1
+	e1, err := st.CreateOrReplace("0", "doc.bin", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(e1.LocalPath, []byte("version-1-data"), 0o600)
+	e1, _ = st.RecordWrite(e1.ID, 14)
+	e1, _ = st.CloseWriter(e1.ID)
+
+	// 模拟上传器打开版本 1 快照
+	snapPath, _, releaseSnap, ok := st.OpenFileSnapshot(e1.ID, e1.Generation)
+	if !ok {
+		t.Fatalf("OpenFileSnapshot failed")
+	}
+
+	// 上传途中用户覆写版本 2：必须分配新文件路径，不得破坏版本 1 快照内容
+	e2, err := st.CreateOrReplace("0", "doc.bin", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e2.LocalPath == snapPath {
+		t.Fatalf("expected new versioned path on overwrite, got same %q", snapPath)
+	}
+	_ = os.WriteFile(e2.LocalPath, []byte("version-2-new"), 0o600)
+	e2, _ = st.RecordWrite(e2.ID, 13)
+	st.CloseWriter(e2.ID)
+
+	gotV1, err := os.ReadFile(snapPath)
+	if err != nil || string(gotV1) != "version-1-data" {
+		t.Fatalf("snapshot v1 corrupted during overwrite: err=%v data=%q", err, string(gotV1))
+	}
+	// 释放快照引用后，旧版本文件应自动延迟删除。
+	releaseSnap()
+	if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+		t.Fatalf("expected old version file %s to be deleted after snapshot release", snapPath)
+	}
+}
+
+func TestStagingStore_DirtyBackpressureAndDirCascadeRemove(t *testing.T) {
+	st := NewStagingStore(t.TempDir(), 100)
+	defer st.Close()
+
+	e1, err := st.CreateOrReplace("dir42", "a.bin", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(e1.LocalPath, bytes.Repeat([]byte("A"), 120), 0o600)
+	st.RecordWrite(e1.ID, 120)
+	st.CloseWriter(e1.ID)
+
+	// 脏数据已超上限（120 > 100），再写入必须触发 ErrStagingFull 背压。
+	if _, err := st.CreateOrReplace("dir42", "b.bin", "", true); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("expected ErrStagingFull, got %v", err)
+	}
+
+	// 删除目录 dir42 应级联清理子暂存文件，并解除背压。
+	removed := st.RemoveByParentCID("dir42")
+	if len(removed) != 1 {
+		t.Fatalf("expected 1 staged child removed, got %d", len(removed))
+	}
+	if _, err := st.CreateOrReplace("dir42", "b.bin", "", true); err != nil {
+		t.Fatalf("expected write to succeed after cascade removal, got %v", err)
+	}
+}
+
+func TestStagingStore_CoWProtectsUploadingSnapshotAndReaderReleasePath(t *testing.T) {
+	st := NewStagingStore(t.TempDir(), 10<<20)
+	defer st.Close()
+
+	// 1. 写入 g1 并关闭，锁定一个模拟上传快照和一个只读读者句柄
+	e1, err := st.CreateOrReplace("0", "doc.bin", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e1.LocalPath, []byte("version-1-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e1, _ = st.RecordWrite(e1.ID, 14)
+	e1, _ = st.CloseWriter(e1.ID)
+
+	snapPath, _, releaseSnap, ok := st.OpenFileSnapshot(e1.ID, e1.Generation)
+	if !ok {
+		t.Fatalf("OpenFileSnapshot failed")
+	}
+	_, releaseReader, ok := st.OpenReader(e1.ID)
+	if !ok {
+		t.Fatalf("OpenReader failed")
+	}
+
+	// 2. 以非截断写打开（CreateOrReplace truncate=false）：必须 CoW 到新版本路径，不能原地破坏 snapPath
+	e2, err := st.CreateOrReplace("0", "doc.bin", "", false)
+	if err != nil {
+		t.Fatalf("CreateOrReplace(truncate=false) failed: %v", err)
+	}
+	if e2.LocalPath == snapPath {
+		t.Fatalf("expected CoW to allocate new path while snapshot is active, got same path %s", e2.LocalPath)
+	}
+	if err := os.WriteFile(e2.LocalPath, []byte("version-2-overwritten"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st.RecordWrite(e2.ID, 21)
+	st.CloseWriter(e2.ID)
+
+	// 3. 验证旧快照内容完好无损
+	gotSnap, err := os.ReadFile(snapPath)
+	if err != nil || string(gotSnap) != "version-1-data" {
+		t.Fatalf("uploading snapshot corrupted! got=%q err=%v", string(gotSnap), err)
+	}
+
+	// 4. 释放旧读者和旧快照后，旧版本文件必须被精确删除，而新版本文件必须保留完好
+	releaseReader()
+	if _, err := os.Stat(snapPath); err != nil {
+		t.Fatalf("snapPath should stay alive until last ref released")
+	}
+	releaseSnap()
+	if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+		t.Fatalf("expected old snapPath to be removed after all refs released, err=%v", err)
+	}
+	gotNew, err := os.ReadFile(e2.LocalPath)
+	if err != nil || string(gotNew) != "version-2-overwritten" {
+		t.Fatalf("new version file unexpectedly damaged or removed: got=%q err=%v", string(gotNew), err)
 	}
 }

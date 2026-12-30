@@ -7,7 +7,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 
-ARG VERSION=0.3.2
+ARG VERSION=0.4.0
 RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/ym-drive ./cmd/115-mount
 
 FROM debian:bookworm-slim
