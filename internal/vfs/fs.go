@@ -337,10 +337,30 @@ func (f *FS) ReadAtNode(ctx context.Context, node Node, dst []byte, offset int64
 	return f.chunks.ReadAt(ctx, node.Entry.PickCode, node.Entry.Size, dst, offset)
 }
 
-// PinHeadTailAsync 在上传成功后将本地文件的头尾分片沉淀到 L2 磁盘 .pin 常驻缓存
+const minPinMediaBytes = 8 << 20 // 8 MiB 以下小文件单次拉取极快，无需写入头尾 .pin 占用系统盘
+
+// IsMediaFileName 判断文件名扩展名是否属于音视频或光盘镜像媒体文件（适合沉淀头尾 .pin 加速起播与拖拽）。
+func IsMediaFileName(name string) bool {
+	ext := strings.ToLower(path.Ext(strings.TrimSpace(name)))
+	switch ext {
+	case ".mp4", ".mkv", ".mov", ".avi", ".ts", ".m2ts", ".flv", ".webm", ".wmv", ".rmvb", ".m4v", ".mpg", ".mpeg", ".3gp", ".iso",
+		".flac", ".wav", ".ape", ".dsf", ".dff", ".mp3", ".m4a", ".aac", ".ogg", ".opus":
+		return true
+	default:
+		return false
+	}
+}
+
+// ShouldPinOnUpload 判断上传完成的文件是否应沉淀头尾分片到 L2 磁盘 .pin 缓存。
+// 仅对 >= 8 MiB 的音视频/媒体文件启用，避免万级文档/图片/日志把 L2 缓存撑满系统盘。
+func ShouldPinOnUpload(fileName string, size int64) bool {
+	return size >= minPinMediaBytes && IsMediaFileName(fileName)
+}
+
+// PinHeadTailAsync 在上传成功后将大媒体文件的头尾分片沉淀到 L2 磁盘 .pin 常驻缓存
 // （由上传队列在 OpenFileSnapshot 引用保护下的后台协程中同步调用，避免文件被提前淘汰删除）。
-func (f *FS) PinHeadTailAsync(localPath, pickCode string, size int64) {
-	if pickCode == "" || size <= 0 || f.chunks == nil || localPath == "" {
+func (f *FS) PinHeadTailAsync(fileName, localPath, pickCode string, size int64) {
+	if !ShouldPinOnUpload(fileName, size) || pickCode == "" || f.chunks == nil || localPath == "" {
 		return
 	}
 	disk := f.chunks.Disk()

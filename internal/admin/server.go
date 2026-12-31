@@ -201,9 +201,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"disk_cache_dir":     cfg.DiskCacheDir,
 			"disk_cache_mb":      cfg.DiskCacheMB,
 			"read_ahead_chunks":  cfg.ReadAhead,
-			"staging_dir":        cfg.StagingDir,
-			"staging_max_gb":     cfg.StagingMaxGB,
-			"upload_concurrency": cfg.UploadConcurrency,
+			"staging_dir":                cfg.StagingDir,
+			"staging_max_gb":             cfg.StagingMaxGB,
+			"staging_purge_after_upload": cfg.StagingPurgeAfterUpload,
+			"upload_concurrency":         cfg.UploadConcurrency,
 			"upload_part_mb":     cfg.UploadPartMB,
 			"upload_debounce_ms": cfg.UploadDebounceMS,
 			"use_internal_oss":   cfg.UseInternalOSS,
@@ -1315,9 +1316,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		DiskCacheDir      *string  `json:"disk_cache_dir"`
 		DiskCacheMB       *int     `json:"disk_cache_mb"`
 		ReadAhead         *int     `json:"read_ahead_chunks"`
-		StagingDir        *string  `json:"staging_dir"`
-		StagingMaxGB      *int     `json:"staging_max_gb"`
-		UploadConcurrency *int     `json:"upload_concurrency"`
+		StagingDir              *string  `json:"staging_dir"`
+		StagingMaxGB            *int     `json:"staging_max_gb"`
+		StagingPurgeAfterUpload *bool    `json:"staging_purge_after_upload"`
+		UploadConcurrency       *int     `json:"upload_concurrency"`
 		UploadPartMB      *int     `json:"upload_part_mb"`
 		UploadDebounceMS  *int     `json:"upload_debounce_ms"`
 		UseInternalOSS    *bool    `json:"use_internal_oss"`
@@ -1369,8 +1371,15 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if body.StagingMaxGB != nil && *body.StagingMaxGB >= 1 {
 			cfg.StagingMaxGB = *body.StagingMaxGB
 		}
+		if body.StagingPurgeAfterUpload != nil {
+			cfg.StagingPurgeAfterUpload = *body.StagingPurgeAfterUpload
+		}
 		if body.UploadConcurrency != nil && *body.UploadConcurrency >= 1 {
-			cfg.UploadConcurrency = *body.UploadConcurrency
+			c := *body.UploadConcurrency
+			if c > 8 {
+				c = 8
+			}
+			cfg.UploadConcurrency = c
 		}
 		if body.UploadPartMB != nil && *body.UploadPartMB >= 1 {
 			cfg.UploadPartMB = *body.UploadPartMB
@@ -1404,12 +1413,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if st := s.d.VFS.Staging(); st != nil {
 		st.Configure(cfg.StagingDir, int64(cfg.StagingMaxGB)<<30)
+		st.SetPurgeAfterUpload(cfg.StagingPurgeAfterUpload)
 	}
 	if s.d.Uploader != nil {
 		s.d.Uploader.Configure(cfg.UploadPartMB, cfg.UseInternalOSS)
 	}
 	if s.d.Uploads != nil {
-		s.d.Uploads.Configure(time.Duration(cfg.UploadDebounceMS) * time.Millisecond)
+		s.d.Uploads.Configure(cfg.UploadConcurrency, time.Duration(cfg.UploadDebounceMS)*time.Millisecond)
 	}
 	s.d.DAV.SetAuth(cfg.WebDAVUser, cfg.WebDAVPass)
 	s.d.DAV.SetReadOnly(cfg.WebDAVReadOnly)

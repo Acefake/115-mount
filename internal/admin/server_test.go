@@ -314,7 +314,7 @@ func TestHandleStatusAndUploads_BoundedViewWithStats(t *testing.T) {
 	h := srv.Handler()
 
 	// 入队 150 条任务（debounce 较大，保持 queued 状态），验证 /api/status 限制在 120 条且返回准确 upload_stats
-	q.Configure(time.Hour)
+	q.Configure(0, time.Hour)
 	for i := 0; i < 150; i++ {
 		q.EnqueueStaged(vfs.StagedEntry{
 			ID:        "st-" + string(rune('a'+(i%26))) + "-" + time.Now().Format("150405") + "-" + string(rune('0'+(i/100))) + string(rune('0'+((i/10)%10))) + string(rune('0'+(i%10))),
@@ -359,5 +359,80 @@ func TestHandleStatusAndUploads_BoundedViewWithStats(t *testing.T) {
 	}
 	if len(upResp.Tasks) != 15 || upResp.Stats.Total != 150 {
 		t.Fatalf("unexpected /api/uploads response: len=%d stats=%+v", len(upResp.Tasks), upResp.Stats)
+	}
+}
+
+func TestHandleSettings_HotConcurrencyAndPurgeAfterUpload(t *testing.T) {
+	srv, store, q := newTestAdmin(t)
+	h := srv.Handler()
+	st := srv.d.VFS.Staging()
+
+	// 先在暂存盘放一个已同步 StagedClean 条目与一个 StagedDirty 条目
+	cleanE, err := st.CreateOrReplace("0", "done.jpg", "r1", true)
+	if err != nil {
+		t.Fatalf("CreateOrReplace clean failed: %v", err)
+	}
+	cleanE, _ = st.RecordWrite(cleanE.ID, 128)
+	cleanE, _ = st.CloseWriter(cleanE.ID)
+	if !st.MarkClean(cleanE.ID, cleanE.Generation, "r1", "pc1") {
+		t.Fatalf("MarkClean failed")
+	}
+
+	dirtyE, err := st.CreateOrReplace("0", "pending.jpg", "", true)
+	if err != nil {
+		t.Fatalf("CreateOrReplace dirty failed: %v", err)
+	}
+	dirtyE, _ = st.RecordWrite(dirtyE.ID, 64)
+	_, _ = st.CloseWriter(dirtyE.ID)
+
+	// POST /api/settings 热开启 staging_purge_after_upload 且将并发调整为 6（超上限测试用 12 -> clamp 8）
+	req := httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewBufferString(`{"upload_concurrency":6,"staging_purge_after_upload":true}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/settings failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if q.Concurrency() != 6 {
+		t.Fatalf("expected hot upload concurrency=6, got %d", q.Concurrency())
+	}
+	if !store.Get().StagingPurgeAfterUpload || store.Get().UploadConcurrency != 6 {
+		t.Fatalf("persisted config mismatch: %+v", store.Get())
+	}
+	if _, ok := st.Lookup("0", "done.jpg"); ok {
+		t.Fatalf("expected clean staging entry purged immediately when staging_purge_after_upload=true")
+	}
+	if _, ok := st.Lookup("0", "pending.jpg"); !ok {
+		t.Fatalf("expected dirty staging entry preserved when purging clean entries")
+	}
+
+	// 验证 /api/status 返回 staging_purge_after_upload 与 upload_concurrency
+	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %d", rec.Code)
+	}
+	var stResp struct {
+		Config struct {
+			UploadConcurrency       int  `json:"upload_concurrency"`
+			StagingPurgeAfterUpload bool `json:"staging_purge_after_upload"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &stResp); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if stResp.Config.UploadConcurrency != 6 || !stResp.Config.StagingPurgeAfterUpload {
+		t.Fatalf("unexpected status config: %+v", stResp.Config)
+	}
+
+	// 测试超过上限 8 时自动夹紧
+	req = httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewBufferString(`{"upload_concurrency":99}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/settings clamp failed: %d", rec.Code)
+	}
+	if q.Concurrency() != 8 || store.Get().UploadConcurrency != 8 {
+		t.Fatalf("expected clamped concurrency=8, got live=%d cfg=%d", q.Concurrency(), store.Get().UploadConcurrency)
 	}
 }

@@ -28,7 +28,7 @@ import (
 )
 
 // version 可通过 -ldflags "-X main.version=x.y.z" 在发版时注入。
-var version = "0.4.4"
+var version = "0.4.5"
 
 func main() {
 	ringLog := diag.NewRingLog(500)
@@ -89,6 +89,9 @@ func main() {
 
 	fs := vfs.New(cachedClient, cfg.RootCID, chunkCache, cfg.ReadOnly)
 	staging := vfs.NewStagingStore(cfg.StagingDir, int64(cfg.StagingMaxGB)<<30)
+	if purged := staging.SetPurgeAfterUpload(cfg.StagingPurgeAfterUpload); purged > 0 {
+		log.Printf("[staging] 已开启上传后自动释放，启动清理 %d 个历史已上传本地暂存副本", purged)
+	}
 	fs.SetStaging(staging)
 
 	uploader := pan115.NewDriverUploader(cachedClient, pan115.DriverUploaderConfig{

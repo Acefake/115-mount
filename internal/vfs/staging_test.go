@@ -487,3 +487,238 @@ func TestStagingStore_PurgesLegacyOSProbesRecoversErrorAndSortsListDirty(t *test
 		}
 	}
 }
+
+func TestStagingStore_PurgeAfterUploadAndDeferredSnapshotCleanup(t *testing.T) {
+	dir := t.TempDir()
+	st := NewStagingStore(dir, 10<<20)
+	defer st.Close()
+
+	// 1. 开启上传后自动释放，对无活跃快照的条目：MarkClean 后立即移除并删掉本地 .dat
+	st.SetPurgeAfterUpload(true)
+	e1, err := st.CreateOrReplace("0", "small.json", "", true)
+	if err != nil {
+		t.Fatalf("CreateOrReplace e1 failed: %v", err)
+	}
+	if err := os.WriteFile(e1.LocalPath, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatalf("write e1 failed: %v", err)
+	}
+	e1, _ = st.RecordWrite(e1.ID, 11)
+	e1, _ = st.CloseWriter(e1.ID)
+	if !st.MarkClean(e1.ID, e1.Generation, "fid-1", "pc-1") {
+		t.Fatalf("MarkClean e1 failed")
+	}
+	if _, ok := st.Lookup("0", "small.json"); ok {
+		t.Fatalf("expected small.json purged from staging index immediately")
+	}
+	if _, err := os.Stat(e1.LocalPath); !os.IsNotExist(err) {
+		t.Fatalf("expected e1 local dat deleted immediately, err=%v", err)
+	}
+	if s := st.Stats(); s.Entries != 0 || s.UsedBytes != 0 {
+		t.Fatalf("expected 0 staging entries/bytes after immediate purge, got %+v", s)
+	}
+
+	// 2. 存在活跃上传快照（模拟 Queue.process + PinHeadTailAsync）：MarkClean 摘除索引但延迟到最后快照释放后再删 .dat
+	e2, _ := st.CreateOrReplace("0", "movie.mp4", "", true)
+	_ = os.WriteFile(e2.LocalPath, []byte("0123456789"), 0o600)
+	e2, _ = st.RecordWrite(e2.ID, 10)
+	e2, _ = st.CloseWriter(e2.ID)
+	snap1, _, rel1, ok := st.OpenFileSnapshot(e2.ID, e2.Generation)
+	if !ok {
+		t.Fatalf("OpenFileSnapshot 1 failed")
+	}
+	_, _, rel2, ok := st.OpenFileSnapshot(e2.ID, e2.Generation)
+	if !ok {
+		t.Fatalf("OpenFileSnapshot 2 failed")
+	}
+	if !st.MarkClean(e2.ID, e2.Generation, "fid-2", "pc-2") {
+		t.Fatalf("MarkClean e2 failed")
+	}
+	if _, ok := st.Lookup("0", "movie.mp4"); ok {
+		t.Fatalf("expected movie.mp4 removed from directory index")
+	}
+	// 快照未完全释放前，.dat 必须仍可读
+	if _, err := os.Stat(snap1); err != nil {
+		t.Fatalf("expected dat kept alive while snapshots held, err=%v", err)
+	}
+	rel1()
+	if _, err := os.Stat(snap1); err != nil {
+		t.Fatalf("expected dat kept alive until last snapshot releases, err=%v", err)
+	}
+	rel2()
+	if _, err := os.Stat(snap1); !os.IsNotExist(err) {
+		t.Fatalf("expected dat removed after final snapshot release, err=%v", err)
+	}
+
+	// 3. 关闭开关攒下历史 clean，再热开启：仅清理无活跃引用的 clean，保留 dirty 与正在读的 clean
+	st.SetPurgeAfterUpload(false)
+	cFree, _ := st.CreateOrReplace("0", "clean-free.txt", "", true)
+	_ = os.WriteFile(cFree.LocalPath, []byte("free"), 0o600)
+	cFree, _ = st.RecordWrite(cFree.ID, 4)
+	cFree, _ = st.CloseWriter(cFree.ID)
+	st.MarkClean(cFree.ID, cFree.Generation, "r-cf", "p-cf")
+
+	cBusy, _ := st.CreateOrReplace("0", "clean-busy.txt", "", true)
+	_ = os.WriteFile(cBusy.LocalPath, []byte("busy"), 0o600)
+	cBusy, _ = st.RecordWrite(cBusy.ID, 4)
+	cBusy, _ = st.CloseWriter(cBusy.ID)
+	st.MarkClean(cBusy.ID, cBusy.Generation, "r-cb", "p-cb")
+	_, relBusy, ok := st.OpenReader(cBusy.ID)
+	if !ok {
+		t.Fatalf("OpenReader cBusy failed")
+	}
+	defer relBusy()
+
+	dKeep, _ := st.CreateOrReplace("0", "dirty-keep.txt", "", true)
+	_ = os.WriteFile(dKeep.LocalPath, []byte("dirty"), 0o600)
+	dKeep, _ = st.RecordWrite(dKeep.ID, 5)
+	_, _ = st.CloseWriter(dKeep.ID)
+
+	if purged := st.SetPurgeAfterUpload(true); purged != 1 {
+		t.Fatalf("SetPurgeAfterUpload(true) purged=%d, want 1", purged)
+	}
+	if _, ok := st.Lookup("0", "clean-free.txt"); ok {
+		t.Fatalf("clean-free.txt should be purged")
+	}
+	if _, err := os.Stat(cFree.LocalPath); !os.IsNotExist(err) {
+		t.Fatalf("clean-free.txt dat should be deleted, err=%v", err)
+	}
+	if _, ok := st.Lookup("0", "clean-busy.txt"); !ok {
+		t.Fatalf("clean-busy.txt with active reader must survive")
+	}
+	if _, ok := st.Lookup("0", "dirty-keep.txt"); !ok {
+		t.Fatalf("dirty-keep.txt must survive")
+	}
+}
+
+func TestShouldPinOnUploadMediaFilter(t *testing.T) {
+	cases := []struct {
+		name string
+		size int64
+		want bool
+	}{
+		{"thumb.jpg", 20 << 20, false},
+		{"meta.json", 16 << 20, false},
+		{"backup.zip", 500 << 20, false},
+		{"tiny.mp4", 4 << 20, false},
+		{"clip.mp4", 8 << 20, true},
+		{"MOVIE.MKV", 2 << 30, true},
+		{"concert.FLAC", 40 << 20, true},
+		{"disc.iso", 4 << 30, true},
+		{"voice.mp3", 10 << 20, true},
+		{"short.mp3", 1 << 20, false},
+	}
+	for _, tc := range cases {
+		if got := ShouldPinOnUpload(tc.name, tc.size); got != tc.want {
+			t.Errorf("ShouldPinOnUpload(%q, %d) = %v, want %v", tc.name, tc.size, got, tc.want)
+		}
+	}
+}
+
+func TestFS_PinHeadTailAsync_MediaFilter(t *testing.T) {
+	diskDir := t.TempDir()
+	disk := NewDiskCache(diskDir, 64<<20)
+	defer disk.Close()
+
+	fp := &fakeProvider{}
+	chunks := NewChunkCache(fp, nil, disk, 4<<20, 16<<20, 0)
+	fs := New(fp, "0", chunks, false)
+
+	srcDir := t.TempDir()
+	writeFileWithSize := func(name string, sz int64) string {
+		t.Helper()
+		p := srcDir + "/" + name
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		if sz > 0 {
+			if _, err := f.WriteAt([]byte("HEAD"), 0); err != nil {
+				t.Fatalf("write head: %v", err)
+			}
+			if _, err := f.WriteAt([]byte("TAIL"), sz-4); err != nil {
+				t.Fatalf("write tail: %v", err)
+			}
+		}
+		_ = f.Close()
+		return p
+	}
+
+	// 小图片、大 JSON、小视频都不应落盘 .pin
+	fs.PinHeadTailAsync("photo.jpg", writeFileWithSize("photo.jpg", 12<<20), "pc-jpg", 12<<20)
+	fs.PinHeadTailAsync("meta.json", writeFileWithSize("meta.json", 16<<20), "pc-json", 16<<20)
+	fs.PinHeadTailAsync("short.mp4", writeFileWithSize("short.mp4", 4<<20), "pc-short", 4<<20)
+	if ds := disk.Stats(); ds.Files != 0 || ds.UsedBytes != 0 {
+		t.Fatalf("expected 0 .pin files for non-media / small media, got %+v", ds)
+	}
+
+	// >= 8 MiB 的 .mp4 应写出头尾 2 个 4 MiB .pin 分片
+	fs.PinHeadTailAsync("movie.mp4", writeFileWithSize("movie.mp4", 10<<20), "pc-movie", 10<<20)
+	if ds := disk.Stats(); ds.Files != 2 || ds.UsedBytes == 0 {
+		t.Fatalf("expected 2 .pin files (head+tail) for 10 MiB mp4, got %+v", ds)
+	}
+}
+
+func TestStagingStore_PurgeAfterUploadCoWRaceWithMarkClean(t *testing.T) {
+	dir := t.TempDir()
+	st := NewStagingStore(dir, 100<<20)
+	defer st.Close()
+	st.SetPurgeAfterUpload(true)
+
+	// 准备 2 MiB 的正在上传条目并持有上传快照，确保 RecordTruncate / CreateOrReplace(false) 进入锁外 CoW 分支
+	payload := bytes.Repeat([]byte("A"), 2<<20)
+	e, err := st.CreateOrReplace("0", "race.bin", "", true)
+	if err != nil {
+		t.Fatalf("CreateOrReplace failed: %v", err)
+	}
+	if err := os.WriteFile(e.LocalPath, payload, 0o600); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	e, _ = st.RecordWrite(e.ID, int64(len(payload)))
+	e, _ = st.CloseWriter(e.ID)
+	if !st.MarkUploading(e.ID, e.Generation, "t-1") {
+		t.Fatalf("MarkUploading failed")
+	}
+	_, _, relSnap, ok := st.OpenFileSnapshot(e.ID, e.Generation)
+	if !ok {
+		t.Fatalf("OpenFileSnapshot failed")
+	}
+
+	// 并发触发 MarkClean 与 RecordTruncate：无论先后顺序，若 RecordTruncate 返回成功，条目必须仍存活且数据完整、未被静默删除
+	truncDone := make(chan error, 1)
+	var truncated StagedEntry
+	go func() {
+		var tErr error
+		truncated, tErr = st.RecordTruncate(e.ID, 1234)
+		truncDone <- tErr
+	}()
+	// 轻微交替调用 MarkClean
+	cleaned := st.MarkClean(e.ID, e.Generation, "fid-r", "pc-r")
+	tErr := <-truncDone
+	relSnap()
+
+	if tErr == nil {
+		if cleaned {
+			t.Fatalf("MarkClean and RecordTruncate must not both succeed on the same generation")
+		}
+		got, exists := st.Lookup("0", "race.bin")
+		if !exists || got.Deleted || got.Size != 1234 || got.State != StagedDirty {
+			t.Fatalf("truncated entry lost or corrupted: exists=%v got=%+v", exists, got)
+		}
+		info, statErr := os.Stat(truncated.LocalPath)
+		if statErr != nil || info.Size() != 1234 {
+			t.Fatalf("truncated dat file missing or wrong size: err=%v info=%v", statErr, info)
+		}
+	} else if !errors.Is(tErr, ErrNotFound) {
+		t.Fatalf("unexpected RecordTruncate error: %v", tErr)
+	}
+
+	// 验证真实并发 Remove 后，若在 CoW 期间被删除，RecordTruncate 必须返回 ErrNotFound 且不残留目标文件
+	e2, _ := st.CreateOrReplace("0", "rm-race.bin", "", true)
+	_ = os.WriteFile(e2.LocalPath, []byte("hello-world"), 0o600)
+	e2, _ = st.RecordWrite(e2.ID, 11)
+	e2, _ = st.CloseWriter(e2.ID)
+	st.Remove("0", "rm-race.bin")
+	if _, err := st.RecordTruncate(e2.ID, 5); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on deleted entry RecordTruncate, got %v", err)
+	}
+}

@@ -82,12 +82,13 @@ type Config struct {
 	MinReqGapMS   int    `json:"min_request_gap_ms"`
 
 	// 写回暂存盘与高速上传配置
-	StagingDir        string `json:"staging_dir"`
-	StagingMaxGB      int    `json:"staging_max_gb"`
-	UploadConcurrency int    `json:"upload_concurrency"`
-	UploadPartMB      int    `json:"upload_part_mb"`
-	UploadDebounceMS  int    `json:"upload_debounce_ms"`
-	UseInternalOSS    bool   `json:"use_internal_oss"`
+	StagingDir              string `json:"staging_dir"`
+	StagingMaxGB            int    `json:"staging_max_gb"`
+	StagingPurgeAfterUpload bool   `json:"staging_purge_after_upload"`
+	UploadConcurrency       int    `json:"upload_concurrency"`
+	UploadPartMB            int    `json:"upload_part_mb"`
+	UploadDebounceMS        int    `json:"upload_debounce_ms"`
+	UseInternalOSS          bool   `json:"use_internal_oss"`
 
 	// 自动更新镜像前缀候选（空串表示直连 GitHub）
 	UpdateMirrors []string `json:"update_mirrors,omitempty"`
@@ -150,9 +151,10 @@ func Default() Config {
 		DiskCacheMB:       10240, // L2 磁盘 10 GB LRU（含头尾常驻）
 		ReadAhead:         4,     // 顺序读 4 路并发预读（16 MB 窗口）
 		MinReqGapMS:       120,
-		StagingDir:        DefaultStagingDir(),
-		StagingMaxGB:      50,
-		UploadConcurrency: 4,
+		StagingDir:              DefaultStagingDir(),
+		StagingMaxGB:            50,
+		StagingPurgeAfterUpload: true,
+		UploadConcurrency:       4,
 		UploadPartMB:      16,
 		UploadDebounceMS:  2000,
 		UseInternalOSS:    false,

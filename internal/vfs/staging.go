@@ -87,8 +87,9 @@ type StagingStore struct {
 	byParent     map[string]map[string]*StagedEntry // parentCID -> name -> entry，保障 ListDir / RemoveByParentCID 为 O(目录条目数)
 	pathRefs     map[string]int                     // localPath -> 活跃只读快照/读句柄引用数
 	pendingDel   map[string]bool                    // 等待 pathRefs 归零后删除的旧版本文件路径
-	manifestPath string
-	evicting     bool
+	manifestPath     string
+	evicting         bool
+	purgeAfterUpload bool
 
 	// 增量维护的容量与状态统计，保障 Stats() 与未超限时的 checkCapacityForWriteLocked / EvictIfNeeded 为 O(1)。
 	dirtyBytes int64
@@ -234,6 +235,45 @@ func (s *StagingStore) Configure(_ string, maxBytes int64) {
 	}
 	s.mu.Unlock()
 	s.EvictIfNeeded()
+}
+
+// SetPurgeAfterUpload 热更新「上传完成后立即释放本地暂存」开关；
+// 开启时立即清理当前无活跃引用的已同步 clean 条目，返回本次清理的条数。
+func (s *StagingStore) SetPurgeAfterUpload(enabled bool) int {
+	s.mu.Lock()
+	s.purgeAfterUpload = enabled
+	s.mu.Unlock()
+	if enabled {
+		return s.PurgeClean()
+	}
+	return 0
+}
+
+// PurgeClean 立即释放所有无活跃读/写句柄与快照引用的 StagedClean 副本，归还宿主机磁盘空间。
+func (s *StagingStore) PurgeClean() int {
+	s.mu.Lock()
+	var toRemove []string
+	purged := 0
+	for _, e := range s.byID {
+		if e.Deleted || !e.Materialized || e.State != StagedClean {
+			continue
+		}
+		if e.OpenReaders > 0 || e.OpenWriters > 0 || s.pathRefs[e.LocalPath] > 0 {
+			continue
+		}
+		if p := s.releasePathLocked(e.LocalPath); p != "" {
+			toRemove = append(toRemove, p)
+		}
+		s.removeByIDLocked(e)
+		s.indexDeleteLocked(e.ParentCID, e.Name, e.ID)
+		purged++
+	}
+	if purged > 0 {
+		s.scheduleManifestSaveLocked()
+	}
+	s.mu.Unlock()
+	removeFilesBestEffort(toRemove...)
+	return purged
 }
 
 func normalizeCID(cid string) string {
@@ -611,6 +651,7 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 	existing, ok := s.byKey[k]
 	if ok && !existing.Deleted {
 		var oldToDelete string
+		writerReserved := false
 		needCoW := !truncate && existing.Materialized && (s.pathRefs[existing.LocalPath] > 0 || existing.State == StagedUploading)
 		if truncate {
 			nextGen := existing.Generation + 1
@@ -641,8 +682,11 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 			oldSize := existing.Size
 			nextGen := existing.Generation + 1
 			newPath := s.versionedPath(existing.ID, nextGen)
-			// 保护源路径在锁外复制期间不被删除
+			origExisting := existing
+			// 保护源路径在锁外复制期间不被删除，并预占写句柄阻断并发 MarkClean 立即释放
 			s.pathRefs[oldPath]++
+			origExisting.OpenWriters++
+			writerReserved = true
 			s.mu.Unlock()
 
 			copyErr := copyFilePrefix(oldPath, newPath, oldSize)
@@ -659,16 +703,34 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 					deferredOld = oldPath
 				}
 			}
+			releaseOrigWriter := func() string {
+				if origExisting.OpenWriters > 0 {
+					origExisting.OpenWriters--
+				}
+				if origExisting.Deleted && origExisting.OpenWriters == 0 && origExisting.OpenReaders == 0 {
+					s.removeByIDLocked(origExisting)
+					return s.releasePathLocked(origExisting.LocalPath)
+				}
+				return ""
+			}
 			if copyErr != nil {
+				extraDel := releaseOrigWriter()
 				s.mu.Unlock()
-				removeFilesBestEffort(append(evictPaths, newPath, deferredOld)...)
+				removeFilesBestEffort(append(evictPaths, newPath, deferredOld, extraDel)...)
 				return StagedEntry{}, copyErr
 			}
 			cur, stillOK := s.byKey[k]
 			if !stillOK || cur.Deleted {
+				extraDel := releaseOrigWriter()
 				s.mu.Unlock()
-				removeFilesBestEffort(append(evictPaths, newPath, deferredOld)...)
+				removeFilesBestEffort(append(evictPaths, newPath, deferredOld, extraDel)...)
 				return StagedEntry{}, ErrNotFound
+			}
+			if cur != origExisting {
+				if extraDel := releaseOrigWriter(); extraDel != "" {
+					evictPaths = append(evictPaths, extraDel)
+				}
+				writerReserved = false
 			}
 			existing = cur
 			if existing.LocalPath == oldPath {
@@ -681,7 +743,7 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 				})
 				oldToDelete = s.releasePathLocked(oldPath)
 			} else {
-				_ = os.Remove(newPath)
+				evictPaths = append(evictPaths, newPath)
 			}
 			if deferredOld != "" && deferredOld != oldToDelete {
 				evictPaths = append(evictPaths, deferredOld)
@@ -690,7 +752,9 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 		if remoteID != "" && existing.RemoteID == "" {
 			existing.RemoteID = remoteID
 		}
-		existing.OpenWriters++
+		if !writerReserved {
+			existing.OpenWriters++
+		}
 		existing.LastAccessAt = now
 		s.scheduleManifestSaveLocked()
 		cp := cloneStaged(existing)
@@ -746,7 +810,9 @@ func (s *StagingStore) BeginLazyCopy(parentCID, name string, remote provider.Ent
 			oldSize := existing.Size
 			nextGen := existing.Generation + 1
 			newPath := s.versionedPath(existing.ID, nextGen)
+			origExisting := existing
 			s.pathRefs[oldPath]++
+			origExisting.OpenWriters++
 			s.mu.Unlock()
 
 			copyErr := copyFilePrefix(oldPath, newPath, oldSize)
@@ -763,16 +829,34 @@ func (s *StagingStore) BeginLazyCopy(parentCID, name string, remote provider.Ent
 					toRemove = append(toRemove, oldPath)
 				}
 			}
+			releaseOrigWriter := func() {
+				if origExisting.OpenWriters > 0 {
+					origExisting.OpenWriters--
+				}
+				if origExisting.Deleted && origExisting.OpenWriters == 0 && origExisting.OpenReaders == 0 {
+					s.removeByIDLocked(origExisting)
+					if p := s.releasePathLocked(origExisting.LocalPath); p != "" {
+						toRemove = append(toRemove, p)
+					}
+				}
+			}
 			if copyErr != nil {
+				releaseOrigWriter()
 				s.mu.Unlock()
 				removeFilesBestEffort(append(toRemove, newPath)...)
 				return StagedEntry{}, copyErr
 			}
 			cur, stillOK := s.byKey[k]
 			if !stillOK || cur.Deleted {
+				releaseOrigWriter()
 				s.mu.Unlock()
 				removeFilesBestEffort(append(toRemove, newPath)...)
 				return StagedEntry{}, ErrNotFound
+			}
+			writerReserved := true
+			if cur != origExisting {
+				releaseOrigWriter()
+				writerReserved = false
 			}
 			existing = cur
 			if existing.LocalPath == oldPath {
@@ -789,7 +873,9 @@ func (s *StagingStore) BeginLazyCopy(parentCID, name string, remote provider.Ent
 			} else {
 				toRemove = append(toRemove, newPath)
 			}
-			existing.OpenWriters++
+			if !writerReserved {
+				existing.OpenWriters++
+			}
 			existing.LastAccessAt = now
 			if existing.RemoteID == "" && remote.ID != "" {
 				existing.RemoteID = remote.ID
@@ -967,25 +1053,31 @@ func (s *StagingStore) RecordTruncate(id string, size int64) (StagedEntry, error
 		targetPath = s.versionedPath(e.ID, nextGen)
 		s.pathRefs[curPath]++
 	}
+	// 锁外复制/截断期间预占写句柄，阻断并发 MarkClean / PurgeClean / EvictIfNeeded 摘除或删盘
+	e.OpenWriters++
+	origEntry := e
 	s.mu.Unlock()
 
-	var copyErr error
+	var ioErr error
 	if needCopy {
-		copyErr = copyFilePrefix(curPath, targetPath, size)
+		ioErr = copyFilePrefix(curPath, targetPath, size)
 	} else {
 		f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
-			return StagedEntry{}, err
+			ioErr = err
+		} else {
+			ioErr = f.Truncate(size)
+			if closeErr := f.Close(); ioErr == nil {
+				ioErr = closeErr
+			}
 		}
-		if err := f.Truncate(size); err != nil {
-			_ = f.Close()
-			return StagedEntry{}, err
-		}
-		_ = f.Close()
 	}
 
 	var toRemove []string
 	s.mu.Lock()
+	if origEntry.OpenWriters > 0 {
+		origEntry.OpenWriters--
+	}
 	if needCopy {
 		if s.pathRefs[curPath] > 0 {
 			s.pathRefs[curPath]--
@@ -998,13 +1090,26 @@ func (s *StagingStore) RecordTruncate(id string, size int64) (StagedEntry, error
 			}
 		}
 	}
-	if copyErr != nil {
+	cleanupDeletedOrig := func() {
+		if origEntry.Deleted && origEntry.OpenWriters == 0 && origEntry.OpenReaders == 0 {
+			s.removeByIDLocked(origEntry)
+			if p := s.releasePathLocked(origEntry.LocalPath); p != "" {
+				toRemove = append(toRemove, p)
+			}
+		}
+	}
+	if ioErr != nil {
+		cleanupDeletedOrig()
 		s.mu.Unlock()
-		removeFilesBestEffort(append(toRemove, targetPath)...)
-		return StagedEntry{}, copyErr
+		if needCopy {
+			toRemove = append(toRemove, targetPath)
+		}
+		removeFilesBestEffort(toRemove...)
+		return StagedEntry{}, ioErr
 	}
 	e, ok = s.byID[id]
-	if !ok {
+	if !ok || e.Deleted {
+		cleanupDeletedOrig()
 		s.mu.Unlock()
 		if needCopy {
 			toRemove = append(toRemove, targetPath)
@@ -1375,12 +1480,28 @@ func (s *StagingStore) MarkUploading(id string, gen uint64, taskID string) bool 
 }
 
 // MarkClean 仅当 Generation 未变更且无活跃写句柄时标记为已同步热缓存（防止旧上传覆盖新写入）。
+// 若开启 purgeAfterUpload，立即从目录视图摘除并在所有活跃快照/读引用归零后物理删除本地 .dat。
 func (s *StagingStore) MarkClean(id string, gen uint64, remoteID, remotePick string) bool {
 	s.mu.Lock()
 	e, ok := s.byID[id]
 	if !ok || e.Deleted || e.Generation != gen || e.OpenWriters > 0 {
 		s.mu.Unlock()
 		return false
+	}
+	if s.purgeAfterUpload {
+		s.indexDeleteLocked(e.ParentCID, e.Name, e.ID)
+		s.mutateEntryLocked(e, func() {
+			e.Deleted = true
+		})
+		var removePath string
+		if e.OpenReaders == 0 && e.OpenWriters == 0 {
+			s.removeByIDLocked(e)
+			removePath = s.releasePathLocked(e.LocalPath)
+		}
+		s.scheduleManifestSaveLocked()
+		s.mu.Unlock()
+		removeFilesBestEffort(removePath)
+		return true
 	}
 	s.mutateEntryLocked(e, func() {
 		e.State = StagedClean

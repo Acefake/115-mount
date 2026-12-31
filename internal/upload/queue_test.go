@@ -37,7 +37,7 @@ func TestQueue_DebounceAndGenerationGuard(t *testing.T) {
 	q := NewQueueWithBackend(nil, fb, st, Config{
 		Concurrency: 2,
 		Debounce:    80 * time.Millisecond,
-		OnUploaded: func(_, _ string, _ int64) {
+		OnUploaded: func(_, _, _ string, _ int64) {
 			pinned.Add(1)
 		},
 	})
@@ -324,4 +324,100 @@ func TestQueue_RetryableEC115SliceBoundsAndListLimitDoneWindow(t *testing.T) {
 	if _, exists := st.Lookup("0", "._junk.jpg"); exists {
 		t.Fatalf("RecoverDirty should remove OS probe entry from staging")
 	}
+}
+
+func TestQueue_HotConfigureConcurrencyScaleUpDownAndClose(t *testing.T) {
+	gate := make(chan struct{})
+	var running atomic.Int32
+	var maxRunning atomic.Int32
+	fb := &fakeBackend{
+		fn: func(ctx context.Context, _, name, _ string, _ func(pan115.UploadProgress)) (pan115.UploadResult, error) {
+			cur := running.Add(1)
+			for {
+				prev := maxRunning.Load()
+				if cur <= prev || maxRunning.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer running.Add(-1)
+			select {
+			case <-gate:
+				return pan115.UploadResult{FileID: "fid-" + name, PickCode: "pc-" + name}, nil
+			case <-ctx.Done():
+				return pan115.UploadResult{}, ctx.Err()
+			}
+		},
+	}
+
+	q := NewQueueWithBackend(nil, fb, nil, Config{Concurrency: 1, Debounce: 0})
+	defer q.Close()
+	if q.Concurrency() != 1 {
+		t.Fatalf("initial Concurrency() = %d, want 1", q.Concurrency())
+	}
+
+	for i := 0; i < 6; i++ {
+		q.Enqueue("0", fmt.Sprintf("batch1-%d.bin", i), "/tmp/unused", 64)
+	}
+
+	waitFor := func(cond func() bool, desc string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for %s (running=%d stats=%+v)", desc, running.Load(), q.Stats())
+	}
+
+	waitFor(func() bool { return running.Load() == 1 }, "1 initial active worker")
+	time.Sleep(40 * time.Millisecond)
+	if running.Load() != 1 {
+		t.Fatalf("expected concurrency capped at 1 before scale-up, got %d", running.Load())
+	}
+
+	// 热扩容至 4：应立即启动 3 个新 worker 并并发处理 4 个在途任务
+	q.Configure(4, -1)
+	if q.Concurrency() != 4 {
+		t.Fatalf("after scale-up Concurrency() = %d, want 4", q.Concurrency())
+	}
+	waitFor(func() bool { return running.Load() == 4 }, "4 active workers after hot scale-up")
+
+	// 热缩容至 1：不应打断已在途的 4 个任务
+	q.Configure(1, -1)
+	if q.Concurrency() != 1 {
+		t.Fatalf("after scale-down Concurrency() = %d, want 1", q.Concurrency())
+	}
+	time.Sleep(40 * time.Millisecond)
+	if running.Load() != 4 {
+		t.Fatalf("scale-down must not cancel in-flight uploads, got running=%d", running.Load())
+	}
+
+	// 放行第一批任务，全部完成后多余 worker 应优雅退出
+	close(gate)
+	waitFor(func() bool { return q.Stats().Done == 6 && running.Load() == 0 }, "batch1 completion")
+
+	// 第二批使用新的阻塞 gate，验证缩容后仅剩 1 路并发
+	gate2 := make(chan struct{})
+	fb.fn = func(ctx context.Context, _, name, _ string, _ func(pan115.UploadProgress)) (pan115.UploadResult, error) {
+		running.Add(1)
+		defer running.Add(-1)
+		select {
+		case <-gate2:
+			return pan115.UploadResult{FileID: "fid-" + name, PickCode: "pc-" + name}, nil
+		case <-ctx.Done():
+			return pan115.UploadResult{}, ctx.Err()
+		}
+	}
+	for i := 0; i < 3; i++ {
+		q.Enqueue("0", fmt.Sprintf("batch2-%d.bin", i), "/tmp/unused", 64)
+	}
+	waitFor(func() bool { return running.Load() == 1 }, "1 active worker in batch2")
+	time.Sleep(60 * time.Millisecond)
+	if got := running.Load(); got != 1 {
+		t.Fatalf("expected scaled-down queue to run only 1 worker, got %d", got)
+	}
+	close(gate2)
+	waitFor(func() bool { return q.Stats().Done == 9 }, "batch2 completion")
 }

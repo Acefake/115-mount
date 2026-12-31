@@ -66,7 +66,7 @@ type QueueStats struct {
 type Config struct {
 	Concurrency int
 	Debounce    time.Duration
-	OnUploaded  func(localPath, pickCode string, size int64)
+	OnUploaded  func(fileName, localPath, pickCode string, size int64)
 }
 
 type taskRuntime struct {
@@ -85,7 +85,7 @@ type Queue struct {
 	api        *pan115.CachedClient
 	backend    pan115.UploadBackend
 	staging    *vfs.StagingStore
-	onUploaded func(localPath, pickCode string, size int64)
+	onUploaded func(fileName, localPath, pickCode string, size int64)
 
 	seq atomic.Int64
 	mu  sync.RWMutex
@@ -99,14 +99,15 @@ type Queue struct {
 	activeByStg map[string]string        // stagedID -> taskID
 	stgLocks    map[string]*stgLockEntry // 引用计数串行化同一 stagedID 的真实上传，防止双任务竞态与表泄漏
 
-	debounce    time.Duration
-	concurrency int
+	debounce time.Duration
 
 	pendingMu     sync.Mutex
 	pendingCond   *sync.Cond
 	pending       []string // 无界 FIFO 待调度队列，避免超过 1024 文件时产生数千阻塞协程
 	pendingHead   int
 	pendingClosed bool
+	targetWorkers int
+	liveWorkers   int
 
 	done   chan struct{}
 	closed bool
@@ -147,9 +148,10 @@ func NewQueueWithBackend(api *pan115.CachedClient, backend pan115.UploadBackend,
 		running:     make(map[string]*taskRuntime),
 		activeByStg: make(map[string]string),
 		stgLocks:    make(map[string]*stgLockEntry),
-		debounce:    debounce,
-		concurrency: conc,
-		done:        make(chan struct{}),
+		debounce:      debounce,
+		targetWorkers: conc,
+		liveWorkers:   conc,
+		done:          make(chan struct{}),
 	}
 	q.pendingCond = sync.NewCond(&q.pendingMu)
 	for i := 0; i < conc; i++ {
@@ -181,13 +183,36 @@ func (q *Queue) acquireStagedLock(stagedID string) func() {
 	}
 }
 
-// Configure 热更新防抖窗口（并发数变更将在重启后完全生效）。
-func (q *Queue) Configure(debounce time.Duration) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if debounce >= 0 {
-		q.debounce = debounce
+// Configure 热更新上传并发路数（1..8）与防抖窗口；扩容立即起新 worker，缩容在在途任务完成后优雅退出。
+func (q *Queue) Configure(concurrency int, debounce time.Duration) {
+	if concurrency > 0 {
+		if concurrency > 8 {
+			concurrency = 8
+		}
+		q.pendingMu.Lock()
+		if !q.pendingClosed {
+			q.targetWorkers = concurrency
+			for q.liveWorkers < q.targetWorkers {
+				q.liveWorkers++
+				q.wg.Add(1)
+				go q.worker()
+			}
+			q.pendingCond.Broadcast()
+		}
+		q.pendingMu.Unlock()
 	}
+	if debounce >= 0 {
+		q.mu.Lock()
+		q.debounce = debounce
+		q.mu.Unlock()
+	}
+}
+
+// Concurrency 返回当前目标并发上传路数。
+func (q *Queue) Concurrency() int {
+	q.pendingMu.Lock()
+	defer q.pendingMu.Unlock()
+	return q.targetWorkers
 }
 
 // RecoverDirty 扫描 StagingStore 中未完成的 dirty 条目并重新入队（用于崩溃/重启恢复，同时兜底过滤 OS 虚拟探测文件）。
@@ -698,11 +723,15 @@ func (q *Queue) Close() {
 func (q *Queue) popPending() (string, bool) {
 	q.pendingMu.Lock()
 	defer q.pendingMu.Unlock()
-	for q.pendingHead >= len(q.pending) && !q.pendingClosed {
+	for {
+		if q.pendingClosed || q.liveWorkers > q.targetWorkers {
+			q.liveWorkers--
+			return "", false
+		}
+		if q.pendingHead < len(q.pending) {
+			break
+		}
 		q.pendingCond.Wait()
-	}
-	if q.pendingClosed {
-		return "", false
 	}
 	id := q.pending[q.pendingHead]
 	q.pending[q.pendingHead] = "" // 释放字符串引用便于 GC
@@ -895,9 +924,11 @@ func (q *Queue) process(id string) {
 		// 先在仍持有 snapshot 引用保护时触发头尾分片沉淀（即使 MarkClean 触发 LRU 淘汰也不会删掉正在读的快照）。
 		if q.onUploaded != nil && res.PickCode != "" && fileSize > 0 {
 			if pinPath, pinSize, pinRel, ok := q.staging.OpenFileSnapshot(stagedID, gen); ok {
+				q.wg.Add(1)
 				go func() {
+					defer q.wg.Done()
 					defer pinRel()
-					q.onUploaded(pinPath, res.PickCode, pinSize)
+					q.onUploaded(fileName, pinPath, res.PickCode, pinSize)
 				}()
 			}
 		}

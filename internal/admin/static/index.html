@@ -1430,8 +1430,20 @@
               </div>
               <div class="setting-row">
                 <div class="setting-info">
+                  <div class="setting-name">上传后立即释放本地暂存</div>
+                  <div class="setting-desc">上传完成自动删除本地暂存副本，避免小系统盘批量迁移占满空间（关闭后保留作热读缓存）</div>
+                </div>
+                <div class="setting-control">
+                  <label class="switch" aria-label="上传后立即释放本地暂存">
+                    <input type="checkbox" id="cfgStagingPurge" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
                   <div class="setting-name">并发上传路数</div>
-                  <div class="setting-desc">同时上传的文件数量，默认 4，建议 2–6（修改后重启生效）</div>
+                  <div class="setting-desc">同时上传的文件数量，默认 4，建议 2–6（保存后立即热生效）</div>
                 </div>
                 <div class="setting-control">
                   <input type="number" id="cfgUpConc" min="1" max="8" />
@@ -2480,6 +2492,7 @@
           $('cfgDirTTL').value = s.config.dir_cache_ttl_sec;
           $('cfgStagingDir').value = s.config.staging_dir || '';
           $('cfgStagingGB').value = s.config.staging_max_gb || 50;
+          $('cfgStagingPurge').checked = s.config.staging_purge_after_upload !== false;
           $('cfgUpConc').value = s.config.upload_concurrency || 4;
           $('cfgUpPartMB').value = s.config.upload_part_mb || 16;
           $('cfgUpDebounce').value = s.config.upload_debounce_ms ?? 2000;
@@ -2865,6 +2878,7 @@
             dir_cache_ttl_sec: +$('cfgDirTTL').value,
             staging_dir: $('cfgStagingDir').value,
             staging_max_gb: +$('cfgStagingGB').value,
+            staging_purge_after_upload: $('cfgStagingPurge').checked,
             upload_concurrency: +$('cfgUpConc').value,
             upload_part_mb: +$('cfgUpPartMB').value,
             upload_debounce_ms: +$('cfgUpDebounce').value,
@@ -2874,8 +2888,9 @@
           })
         });
         showToast('设置已保存');
-        $('settingsMsg').textContent = '已生效（目录与并发路数需重启）';
+        $('settingsMsg').textContent = '已热生效（缓存目录变更需重启）';
         setTimeout(() => $('settingsMsg').textContent = '', 3500);
+        settingsLoaded = false;
         refresh();
       } catch (e) {
         $('settingsMsg').textContent = e.message;
