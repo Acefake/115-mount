@@ -99,13 +99,14 @@ type StagingStore struct {
 	cleanCnt   int
 	errorCnt   int
 
-	manifestMu    sync.Mutex
-	manifestSeq   uint64
-	writtenSeq    uint64
-	manifestWG    sync.WaitGroup
-	manifestDirty bool
-	manifestTimer *time.Timer
-	closed        bool
+	manifestMu      sync.Mutex
+	manifestSeq     uint64
+	writtenSeq      uint64
+	manifestWG      sync.WaitGroup
+	manifestDirty   bool
+	manifestTimer   *time.Timer
+	manifestCorrupt bool
+	closed          bool
 }
 
 // NewStagingStore 初始化暂存目录、从 manifest.json 恢复未完成条目，并清理孤儿 .dat/.tmp 文件。
@@ -128,7 +129,9 @@ func NewStagingStore(dir string, maxBytes int64) *StagingStore {
 		manifestPath: filepath.Join(dir, "manifest.json"),
 	}
 	s.loadManifest()
-	s.sweepOrphans()
+	if !s.manifestCorrupt {
+		s.sweepOrphans()
+	}
 	return s
 }
 
@@ -210,12 +213,12 @@ func (s *StagingStore) Close() {
 		s.manifestTimer.Stop()
 		s.manifestTimer = nil
 	}
-	seq, data := s.snapshotManifestLocked()
+	seq, entries := s.snapshotManifestLocked()
 	s.manifestDirty = false
 	s.mu.Unlock()
 
 	s.manifestWG.Wait()
-	if data != nil {
+	if data := marshalManifestEntries(entries); data != nil {
 		s.writeManifestFile(seq, data)
 	}
 }
@@ -321,6 +324,11 @@ func (s *StagingStore) loadManifest() {
 	}
 	var m stagingManifest
 	if err := json.Unmarshal(data, &m); err != nil {
+		// manifest.json 损坏时备份并跳过 sweepOrphans，避免清空用户未上传的 .dat 数据（P1）。
+		s.manifestCorrupt = true
+		backupPath := fmt.Sprintf("%s.corrupt-%d", s.manifestPath, time.Now().Unix())
+		_ = os.Rename(s.manifestPath, backupPath)
+		log.Printf("[staging] 警告：manifest.json 解析失败（%v），已备份为 %s 并保留暂存 .dat 文件", err, backupPath)
 		return
 	}
 	changed := false
@@ -416,7 +424,7 @@ func (s *StagingStore) sweepOrphans() {
 	}
 }
 
-func (s *StagingStore) marshalManifestLocked() []byte {
+func (s *StagingStore) cloneManifestEntriesLocked() []*StagedEntry {
 	entries := make([]*StagedEntry, 0, len(s.byID))
 	for _, e := range s.byID {
 		if e.Deleted {
@@ -425,6 +433,10 @@ func (s *StagingStore) marshalManifestLocked() []byte {
 		cp := *e
 		entries = append(entries, &cp)
 	}
+	return entries
+}
+
+func marshalManifestEntries(entries []*StagedEntry) []byte {
 	// 使用紧凑 JSON，将万级暂存条目的 manifest 体积与序列化耗时降低约 3 倍。
 	data, err := json.Marshal(stagingManifest{Entries: entries})
 	if err != nil {
@@ -433,9 +445,9 @@ func (s *StagingStore) marshalManifestLocked() []byte {
 	return data
 }
 
-func (s *StagingStore) snapshotManifestLocked() (uint64, []byte) {
+func (s *StagingStore) snapshotManifestLocked() (uint64, []*StagedEntry) {
 	s.manifestSeq++
-	return s.manifestSeq, s.marshalManifestLocked()
+	return s.manifestSeq, s.cloneManifestEntriesLocked()
 }
 
 func (s *StagingStore) writeManifestFile(seq uint64, data []byte) {
@@ -458,6 +470,11 @@ func (s *StagingStore) writeManifestFile(seq uint64, data []byte) {
 		_ = os.Remove(tmpName)
 		return
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return
@@ -474,7 +491,7 @@ func (s *StagingStore) writeManifestFile(seq uint64, data []byte) {
 	_ = os.Remove(tmpName)
 }
 
-// scheduleManifestSaveLocked 防抖 500ms 异步落盘 manifest（高频元操作在锁外写盘并通过单调序号防止旧快照覆盖新状态）。
+// scheduleManifestSaveLocked 防抖 500ms 异步落盘 manifest（高频元操作在锁外序列化并写盘，通过单调序号防止旧快照覆盖新状态）。
 func (s *StagingStore) scheduleManifestSaveLocked() {
 	if s.closed {
 		return
@@ -491,11 +508,11 @@ func (s *StagingStore) scheduleManifestSaveLocked() {
 			return
 		}
 		s.manifestDirty = false
-		seq, data := s.snapshotManifestLocked()
+		seq, entries := s.snapshotManifestLocked()
 		s.manifestWG.Add(1)
 		s.mu.Unlock()
 		defer s.manifestWG.Done()
-		if data != nil {
+		if data := marshalManifestEntries(entries); data != nil {
 			s.writeManifestFile(seq, data)
 		}
 	})
@@ -508,8 +525,8 @@ func (s *StagingStore) flushManifestNowLocked() {
 		s.manifestTimer = nil
 	}
 	s.manifestDirty = false
-	seq, data := s.snapshotManifestLocked()
-	if data != nil {
+	seq, entries := s.snapshotManifestLocked()
+	if data := marshalManifestEntries(entries); data != nil {
 		s.writeManifestFile(seq, data)
 	}
 }
@@ -1228,7 +1245,7 @@ func (s *StagingStore) CloseWriter(id string) (entry StagedEntry, needUpload boo
 		if hasStat {
 			e.Size = statSize
 		}
-		if e.OpenWriters == 0 && e.State == StagedWriting {
+		if e.OpenWriters == 0 && (e.State == StagedWriting || e.State == StagedDirty) {
 			e.State = StagedDirty
 			needUpload = true
 		}

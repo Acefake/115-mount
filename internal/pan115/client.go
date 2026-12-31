@@ -29,7 +29,7 @@ const (
 	DefaultUA          = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 	DownloadUA         = driver.UA115Browser
 	DefaultRef         = "https://115.com/"
-	dirPageSize        = 200
+	dirPageSize        = 1000
 	dirMaxPages        = 500
 )
 
@@ -94,10 +94,29 @@ type Client struct {
 	lastReason   string
 }
 
+func newAPIHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 25 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 20 * time.Second,
+		},
+	}
+}
+
 // NewClient 创建一个 115 客户端。
 func NewClient(cookie string, minGap time.Duration) *Client {
 	c := &Client{
-		httpClient:   &http.Client{Timeout: 25 * time.Second},
+		httpClient:   newAPIHTTPClient(),
 		baseURL:      WebAPIOrigin,
 		proBaseURL:   ProAPIOrigin,
 		listFallback: NatsortFilesOrigin,

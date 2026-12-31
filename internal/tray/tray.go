@@ -111,13 +111,14 @@ func (a *App) onReady() {
 	}
 
 	var mounting atomic.Bool
+	var unmounting atomic.Bool
 	go func() {
 		ticker := time.NewTicker(4 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				if !mounting.Load() {
+				if !mounting.Load() && !unmounting.Load() {
 					refreshMountItems()
 				}
 			case <-mOpen.ClickedCh:
@@ -153,10 +154,19 @@ func (a *App) onReady() {
 				}
 				refreshMountItems()
 			case <-mUnmount.ClickedCh:
-				if err := a.Mounter.Unmount(); err != nil {
-					log.Printf("[tray] 卸载失败: %v", err)
+				if !unmounting.CompareAndSwap(false, true) {
+					continue
 				}
-				refreshMountItems()
+				mUnmount.Disable()
+				mUnmount.SetTitle("正在卸载…")
+				go func() {
+					defer unmounting.Store(false)
+					if err := a.Mounter.UnmountAll(); err != nil {
+						log.Printf("[tray] 一键卸载失败: %v", err)
+						_ = OpenBrowser(a.AdminURL)
+					}
+					refreshMountItems()
+				}()
 			case <-mAutoStart.ClickedCh:
 				next := !mAutoStart.Checked()
 				if err := autostart.Set(next); err != nil {

@@ -43,6 +43,7 @@ type Server struct {
 	ln        net.Listener
 	mu        sync.Mutex
 	conns     map[net.Conn]struct{}
+	connWg    sync.WaitGroup
 	closed    bool
 	matLocks  map[string]*matLockEntry
 	matMu     sync.Mutex
@@ -110,13 +111,14 @@ func (s *Server) Serve(ln net.Listener) error {
 			return nil
 		}
 		s.conns[conn] = struct{}{}
+		s.connWg.Add(1)
 		s.mu.Unlock()
 
 		go s.serveConn(conn)
 	}
 }
 
-// Close 停止监听并断开全部活跃 SMB 连接。
+// Close 停止监听、断开全部活跃 SMB 连接，并等待连接协程释放所有文件句柄（最长 3s）以防关机竞态。
 func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -137,6 +139,15 @@ func (s *Server) Close() error {
 	}
 	for _, c := range active {
 		_ = c.Close()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.connWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
 	}
 	return err
 }
@@ -250,6 +261,7 @@ func (s *Server) serveConn(raw net.Conn) {
 		s.mu.Lock()
 		delete(s.conns, raw)
 		s.mu.Unlock()
+		s.connWg.Done()
 	}()
 
 	var hdr [4]byte
@@ -795,6 +807,11 @@ func (c *smbConn) handleSessionSetup(h smb2Header, msg []byte) ([]byte, uint16, 
 
 		sessionKey, err := verifyNTLMAuthenticate(ntlmMsg, challenge, c.srv.cfg.Username, c.srv.cfg.Password)
 		if err != nil {
+			c.stateMu.Lock()
+			if cur := c.sessions[sess.id]; cur == sess && !cur.authenticated {
+				delete(c.sessions, sess.id)
+			}
+			c.stateMu.Unlock()
 			return buildSMB2ErrorResponse(h, statusLogonFailure, sess.id, 0), 0, nil
 		}
 
@@ -1545,6 +1562,7 @@ func (c *smbConn) ensureMaterialized(fh *smbHandle) error {
 	if err != nil {
 		return err
 	}
+	var writtenSize int64
 	if node.Entry.Size > 0 && node.Entry.PickCode != "" {
 		ctx, cancel := context.WithTimeout(c.ctx, 10*time.Minute)
 		defer cancel()
@@ -1555,6 +1573,7 @@ func (c *smbConn) ensureMaterialized(fh *smbHandle) error {
 			if n > 0 {
 				if _, wErr := f.WriteAt(buf[:n], off); wErr != nil {
 					_ = f.Close()
+					_ = os.Remove(localPath)
 					return wErr
 				}
 				off += int64(n)
@@ -1564,14 +1583,16 @@ func (c *smbConn) ensureMaterialized(fh *smbHandle) error {
 					break
 				}
 				_ = f.Close()
+				_ = os.Remove(localPath)
 				return rErr
 			}
 			if n == 0 {
 				break
 			}
 		}
+		writtenSize = off
 	}
-	st.MarkMaterialized(stagedID, node.Entry.Size)
+	st.MarkMaterialized(stagedID, writtenSize)
 	fh.mu.Lock()
 	fh.file = f
 	fh.materialized = true
@@ -1613,6 +1634,18 @@ func (c *smbConn) handleWrite(h smb2Header, msg []byte, cs *compoundState) []byt
 
 	payload := msg[dataOff : dataOff+dataLen]
 	fh.mu.Lock()
+	// 若并发句柄触发了 CoW 截断切换到新版本路径，自动重绑 fh.file 防止写入旧孤儿文件（P1）。
+	if st := c.srv.fs.Staging(); st != nil && fh.stagedID != "" {
+		if cur, ok := st.GetByID(fh.stagedID); ok && cur.LocalPath != "" && cur.LocalPath != fh.localPath {
+			if nf, oErr := os.OpenFile(cur.LocalPath, os.O_CREATE|os.O_RDWR, 0o600); oErr == nil {
+				if fh.file != nil {
+					_ = fh.file.Close()
+				}
+				fh.file = nf
+				fh.localPath = cur.LocalPath
+			}
+		}
+	}
 	n, err := fh.file.WriteAt(payload, offset)
 	if err == nil {
 		fh.dirty = true
@@ -1703,6 +1736,8 @@ func (c *smbConn) handleQueryDirectory(h smb2Header, msg []byte, cs *compoundSta
 		if firstCall && len(fh.dirEntries) == 0 {
 			return buildSMB2ErrorResponse(h, statusNoSuchFile, h.SessionID, h.TreeID)
 		}
+		// 枚举完毕后释放缓存切片，避免长期打开的目录句柄持续占用内存。
+		fh.dirEntries = nil
 		return buildSMB2ErrorResponse(h, statusNoMoreFiles, h.SessionID, h.TreeID)
 	}
 
@@ -1832,7 +1867,7 @@ func (c *smbConn) handleSetInfo(h smb2Header, msg []byte, cs *compoundState) []b
 	if !ok {
 		return buildSMB2ErrorResponse(h, statusInvalidHandle, h.SessionID, h.TreeID)
 	}
-	if bufOff < smb2HeaderSize || bufOff+bufLen > len(msg) {
+	if bufLen < 0 || bufOff < smb2HeaderSize || bufOff+bufLen > len(msg) {
 		return buildSMB2ErrorResponse(h, statusInvalidParameter, h.SessionID, h.TreeID)
 	}
 	inBuf := msg[bufOff : bufOff+bufLen]

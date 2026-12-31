@@ -1171,6 +1171,7 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
               </button>
               <button class="btn" id="clearCacheBtn">清空缓存</button>
+              <button class="btn" id="quickUnmountBtn" style="display:none;">一键卸载</button>
               <button class="btn btn-primary" id="quickMountBtn">一键挂载到本地</button>
             </div>
           </div>
@@ -1295,6 +1296,7 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
                 新建挂载点
               </button>
+              <button class="btn" id="mountsQuickUnmountBtn" style="display:none;">一键卸载</button>
               <button class="btn btn-primary" id="mountsQuickBtn">一键挂载到本地</button>
             </div>
           </div>
@@ -2670,6 +2672,42 @@
       applyBtn($('quickMountBtn'));
       applyBtn($('mountsQuickBtn'));
       applyBtn($('emptyQuickMountBtn'));
+
+      const mountedCount = liveMounts.filter(x => x.mounted).length;
+      const applyUnmountBtn = (btn) => {
+        if (!btn) return;
+        if (mountedCount > 0) {
+          btn.style.display = 'inline-flex';
+          btn.disabled = quickUnmountBusy || quickBusy || installing;
+          btn.textContent = quickUnmountBusy ? '正在卸载…' : (mountedCount > 1 ? `一键卸载全部 (${mountedCount})` : '一键卸载');
+          btn.onclick = () => triggerQuickUnmount();
+        } else {
+          btn.style.display = 'none';
+          btn.disabled = false;
+        }
+      };
+      applyUnmountBtn($('quickUnmountBtn'));
+      applyUnmountBtn($('mountsQuickUnmountBtn'));
+    }
+
+    let quickUnmountBusy = false;
+    async function triggerQuickUnmount() {
+      if (quickUnmountBusy || quickBusy) return;
+      quickUnmountBusy = true;
+      setMountErr('');
+      const btns = [$('quickUnmountBtn'), $('mountsQuickUnmountBtn')].filter(Boolean);
+      btns.forEach(b => { b.disabled = true; b.textContent = '正在卸载…'; });
+      try {
+        await api('/api/unmount', { method: 'POST' });
+        showToast('已一键卸载全部挂载点');
+      } catch (e) {
+        setMountErr(e.message);
+        showToast(e.message);
+      } finally {
+        quickUnmountBusy = false;
+        if (lastStatus) renderQuickMountButtons(lastStatus);
+        refresh();
+      }
     }
 
     async function triggerQuickMount() {
@@ -2720,8 +2758,23 @@
       if (msg) { el.textContent = msg; el.style.display = 'block'; }
       else { el.textContent = ''; el.style.display = 'none'; }
     }
-    async function mountID(id) { setMountErr(''); try { await api(`/api/mounts/${id}/mount`, { method: 'POST' }); showToast('挂载成功'); refresh(); } catch (e) { setMountErr(e.message); } }
-    async function unmountID(id) { setMountErr(''); try { await api(`/api/mounts/${id}/unmount`, { method: 'POST' }); showToast('已卸载'); refresh(); } catch (e) { setMountErr(e.message); } }
+    const rowMountBusy = new Set();
+    async function mountID(id) {
+      if (rowMountBusy.has(id)) return;
+      rowMountBusy.add(id);
+      setMountErr('');
+      try { await api(`/api/mounts/${id}/mount`, { method: 'POST' }); showToast('挂载成功'); refresh(); }
+      catch (e) { setMountErr(e.message); }
+      finally { rowMountBusy.delete(id); }
+    }
+    async function unmountID(id) {
+      if (rowMountBusy.has(id)) return;
+      rowMountBusy.add(id);
+      setMountErr('');
+      try { await api(`/api/mounts/${id}/unmount`, { method: 'POST' }); showToast('已卸载'); refresh(); }
+      catch (e) { setMountErr(e.message); }
+      finally { rowMountBusy.delete(id); }
+    }
     async function delMount(id) { setMountErr(''); try { await api(`/api/mounts/${id}`, { method: 'DELETE' }); showToast('已删除挂载点'); refresh(); } catch (e) { setMountErr(e.message); } }
     async function toggleMountMode(id, ro) {
       setMountErr('');

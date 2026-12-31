@@ -547,7 +547,15 @@ func (q *Queue) ClearDone() int {
 		kept = append(kept, id)
 	}
 	q.order = kept
-	q.terminalQ = nil
+	// 仅保留仍在 q.tasks 中的终态失败任务，避免清空后超限失败记录无法被 trimHistoryLocked 裁剪。
+	keptTerm := make([]string, 0, len(q.terminalQ))
+	for i := q.terminalHd; i < len(q.terminalQ); i++ {
+		tid := q.terminalQ[i]
+		if rt, ok := q.tasks[tid]; ok && isTerminalState(rt.task.State) {
+			keptTerm = append(keptTerm, tid)
+		}
+	}
+	q.terminalQ = keptTerm
 	q.terminalHd = 0
 	return removed
 }

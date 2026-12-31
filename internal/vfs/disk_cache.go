@@ -113,14 +113,21 @@ func (d *DiskCache) enabledLocked() bool {
 	return d.dir != "" && d.maxBytes > 0
 }
 
-func (d *DiskCache) keyPath(pickCode string, chunkSize, idx int64, pinned bool) string {
+func keyPathForDir(dir, pickCode string, chunkSize, idx int64, pinned bool) (primary, alternate string) {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", pickCode, chunkSize, idx)))
 	hexName := hex.EncodeToString(sum[:16])
-	ext := ".bin"
+	sub := filepath.Join(dir, hexName[:2])
+	pinPath := filepath.Join(sub, hexName+".pin")
+	binPath := filepath.Join(sub, hexName+".bin")
 	if pinned {
-		ext = ".pin"
+		return pinPath, binPath
 	}
-	return filepath.Join(d.dir, hexName[:2], hexName+ext)
+	return binPath, pinPath
+}
+
+func (d *DiskCache) keyPath(pickCode string, chunkSize, idx int64, pinned bool) string {
+	p, _ := keyPathForDir(d.dir, pickCode, chunkSize, idx, pinned)
+	return p
 }
 
 // Get 尝试从 L2 磁盘缓存读取分片，命中时节流更新访问时间以维持 LRU。
@@ -130,9 +137,10 @@ func (d *DiskCache) Get(pickCode string, chunkSize, idx int64, pinned bool) ([]b
 		d.mu.Unlock()
 		return nil, false
 	}
-	p := d.keyPath(pickCode, chunkSize, idx, pinned)
-	alt := d.keyPath(pickCode, chunkSize, idx, !pinned)
+	dir := d.dir
 	d.mu.Unlock()
+
+	p, alt := keyPathForDir(dir, pickCode, chunkSize, idx, pinned)
 
 	data, err := os.ReadFile(p)
 	target := p

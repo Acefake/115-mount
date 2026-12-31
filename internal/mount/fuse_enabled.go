@@ -188,12 +188,11 @@ func (m *Manager) MountSpec(spec Spec) error {
 		}
 	}()
 
-	// 最多等待 3s（macOS FUSE-T 启本地 NFS 服务通常需 0.5-1.5s），通过盘符存在或设备号变化确认已真正挂上。
+	// 最多等待 3s（macOS FUSE-T 启本地 NFS 服务通常需 0.5-1.5s），优先通过 Init() 就绪信号或盘符/设备号变化确认挂上。
 	readyDeadline := time.NewTimer(3 * time.Second)
 	defer readyDeadline.Stop()
-	probeTicker := time.NewTicker(80 * time.Millisecond)
+	probeTicker := time.NewTicker(40 * time.Millisecond)
 	defer probeTicker.Stop()
-	minWait := time.Now().Add(350 * time.Millisecond)
 
 	exitedEarly := false
 waitLoop:
@@ -202,12 +201,11 @@ waitLoop:
 		case <-done:
 			exitedEarly = true
 			break waitLoop
+		case <-ffs.readyCh:
+			break waitLoop
 		case <-readyDeadline.C:
 			break waitLoop
 		case <-probeTicker.C:
-			if time.Now().Before(minWait) {
-				continue
-			}
 			if runtime.GOOS == "windows" {
 				probePath := spec.MountPoint
 				if len(probePath) == 2 && probePath[1] == ':' {
@@ -240,7 +238,15 @@ waitLoop:
 				rec.mounting = false
 				rec.mounted = true
 				rec.backend = "fuse"
-				rec.active = &cgofuseActive{host: host, done: done, preUnmount: cleanupSidebar, postUnmount: cleanupSidebar}
+				rec.active = &cgofuseActive{
+					host: host,
+					done: done,
+					preUnmount: func() {
+						ffs.mountStop()
+						cleanupSidebar()
+					},
+					postUnmount: cleanupSidebar,
+				}
 				committed = true
 			}
 			m.mu.Unlock()
@@ -290,7 +296,7 @@ func mountExitHint(drv DriverInfo, mountPoint string) string {
 	}
 }
 
-// UnmountID 卸载指定 ID 的挂载点。
+// UnmountID 卸载指定 ID 的挂载点。卸载失败时保留活跃句柄状态以便用户关闭占用程序后重试，避免僵尸盘符。
 func (m *Manager) UnmountID(id string) error {
 	m.mu.Lock()
 	rec, ok := m.records[id]
@@ -301,17 +307,22 @@ func (m *Manager) UnmountID(id string) error {
 	active := rec.active
 	m.mu.Unlock()
 	err := active.Unmount()
+	if err != nil {
+		m.recordErr(id, err.Error())
+		return err
+	}
 	m.mu.Lock()
 	if cur, exists := m.records[id]; exists && cur.active == active {
 		cur.mounted = false
 		cur.active = nil
 		cur.backend = ""
+		cur.lastErr = ""
 	}
 	m.mu.Unlock()
-	return err
+	return nil
 }
 
-// UnmountAll 卸载全部活跃挂载点。
+// UnmountAll 并行卸载全部活跃挂载点，提升多挂载点一键卸载与关机退出速度。
 func (m *Manager) UnmountAll() error {
 	type target struct {
 		id     string
@@ -325,19 +336,38 @@ func (m *Manager) UnmountAll() error {
 		}
 	}
 	m.mu.Unlock()
-	var firstErr error
-	for _, t := range targets {
-		if err := t.active.Unmount(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		m.mu.Lock()
-		if cur, exists := m.records[t.id]; exists && cur.active == t.active {
-			cur.mounted = false
-			cur.active = nil
-			cur.backend = ""
-		}
-		m.mu.Unlock()
+	if len(targets) == 0 {
+		return nil
 	}
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for _, t := range targets {
+		wg.Add(1)
+		go func(t target) {
+			defer wg.Done()
+			if err := t.active.Unmount(); err != nil {
+				m.recordErr(t.id, err.Error())
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+				return
+			}
+			m.mu.Lock()
+			if cur, exists := m.records[t.id]; exists && cur.active == t.active {
+				cur.mounted = false
+				cur.active = nil
+				cur.backend = ""
+				cur.lastErr = ""
+			}
+			m.mu.Unlock()
+		}(t)
+	}
+	wg.Wait()
 	return firstErr
 }
 
@@ -368,6 +398,7 @@ func (c *cgofuseActive) Unmount() error {
 	select {
 	case <-c.done:
 	case <-time.After(5 * time.Second):
+		return errors.New("卸载超时，仍有程序正在占用挂载目录，请关闭占用窗口后重试")
 	}
 	if c.postUnmount != nil {
 		c.postUnmount()
@@ -422,9 +453,14 @@ type fuseFS struct {
 	matLocks   map[string]*fuseMatLock
 	uid        uint32
 	gid        uint32
+	readyOnce  sync.Once
+	readyCh    chan struct{}
+	mountCtx   context.Context
+	mountStop  context.CancelFunc
 }
 
 func newFuseFS(v *vfs.FS, uploads *upload.Queue) *fuseFS {
+	mCtx, mStop := context.WithCancel(context.Background())
 	return &fuseFS{
 		vfs:        v,
 		uploads:    uploads,
@@ -434,7 +470,17 @@ func newFuseFS(v *vfs.FS, uploads *upload.Queue) *fuseFS {
 		matLocks:   make(map[string]*fuseMatLock),
 		uid:        uint32(os.Getuid()),
 		gid:        uint32(os.Getgid()),
+		readyCh:    make(chan struct{}),
+		mountCtx:   mCtx,
+		mountStop:  mStop,
 	}
+}
+
+// Init 在 FUSE 文件系统就绪时立即通知挂载调用方，消除固定等待延迟。
+func (f *fuseFS) Init() {
+	f.readyOnce.Do(func() {
+		close(f.readyCh)
+	})
 }
 
 func (f *fuseFS) acquireMatLock(stagedID string) func() {
@@ -505,8 +551,11 @@ func (f *fuseFS) fillStat(stat *fuse.Stat_t, entry provider.Entry) {
 	stat.Ctim = ts
 }
 
-// Destroy 在卸载时释放全部残留文件句柄与暂存引用计数，避免 FD 与文件锁泄漏。
+// Destroy 在卸载时取消在途远端拉取并释放全部残留文件句柄与暂存引用计数，避免 FD 与文件锁泄漏。
 func (f *fuseFS) Destroy() {
+	if f.mountStop != nil {
+		f.mountStop()
+	}
 	f.mu.Lock()
 	remaining := make([]*openHandle, 0, len(f.handles))
 	for _, h := range f.handles {
@@ -730,9 +779,13 @@ func (f *fuseFS) ensureMaterialized(h *openHandle) error {
 		}
 		h.file = fp
 	}
-	// 仅在真正修改远端已有文件时流式拉取内容到本地暂存盘（Lazy CoW）。
+	// 仅在真正修改远端已有文件时流式拉取内容到本地暂存盘（Lazy CoW），绑定挂载上下文便于卸载时立即中止。
 	if h.entry.PickCode != "" && h.entry.Size > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		parentCtx := f.mountCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
 		defer cancel()
 		const bufSize = 4 << 20
 		buf := make([]byte, bufSize)
@@ -745,11 +798,15 @@ func (f *fuseFS) ensureMaterialized(h *openHandle) error {
 			n, err := f.vfs.ReadAt(ctx, h.entry, buf[:toRead], off)
 			if n > 0 {
 				if _, wErr := h.file.WriteAt(buf[:n], off); wErr != nil {
+					_ = h.file.Close()
+					h.file = nil
 					return wErr
 				}
 				off += int64(n)
 			}
 			if err != nil && !errors.Is(err, io.EOF) {
+				_ = h.file.Close()
+				h.file = nil
 				return err
 			}
 			if n == 0 {
@@ -1040,6 +1097,18 @@ func (f *fuseFS) Write(_ string, buff []byte, ofst int64, fh uint64) int {
 		return -fuse.EIO
 	}
 	h.mu.Lock()
+	// 若并发句柄触发了 CoW 截断切换到新版本路径，自动重绑 h.file 防止写入旧孤儿文件（P1）。
+	if st := f.staging(); st != nil && h.stagedID != "" {
+		if cur, ok := st.GetByID(h.stagedID); ok && cur.LocalPath != "" && cur.LocalPath != h.localPath {
+			if nf, oErr := os.OpenFile(cur.LocalPath, os.O_CREATE|os.O_RDWR, 0o600); oErr == nil {
+				if h.file != nil {
+					_ = h.file.Close()
+				}
+				h.file = nf
+				h.localPath = cur.LocalPath
+			}
+		}
+	}
 	writeOff := ofst
 	if h.appendMode {
 		writeOff = h.size

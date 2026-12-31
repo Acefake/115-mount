@@ -800,9 +800,10 @@ func (u *DriverUploader) uploadSingleOSS(
 }
 
 type prefetchedChunk struct {
-	chunk MultipartChunk
-	data  []byte
-	err   error
+	chunk  MultipartChunk
+	data   []byte
+	rawBuf []byte
+	err    error
 }
 
 func (u *DriverUploader) uploadMultipartOSS(
@@ -833,6 +834,22 @@ func (u *DriverUploader) uploadMultipartOSS(
 		oss.Sequential(),
 		oss.WithContext(ctx),
 	)
+	if err != nil && isTokenExpiredError(err) {
+		if newTok, tErr := u.getOSSToken(drv, true); tErr == nil {
+			if newBucket, bErr := u.getBucket(endpoint, newTok, params.Bucket); bErr == nil {
+				tok = newTok
+				bucket = newBucket
+				imur, err = bucket.InitiateMultipartUpload(
+					params.Object,
+					oss.SetHeader(driver.OssSecurityTokenHeaderName, tok.SecurityToken),
+					oss.UserAgentHeader(driver.OSSUserAgent),
+					oss.EnableSha1(),
+					oss.Sequential(),
+					oss.WithContext(ctx),
+				)
+			}
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("初始化 OSS 分片上传失败: %w", err)
 	}
@@ -853,27 +870,44 @@ func (u *DriverUploader) uploadMultipartOSS(
 		)
 	}
 
-	// 双缓冲 SSD 预读：读盘下一片与上传当前片并行。
+	// 双缓冲 SSD 预读：复用 2 个固定大缓冲区循环读盘与上传，避免大文件产生 GB 级 GC 抖动。
+	maxChunkSize := int64(0)
+	for _, ch := range chunks {
+		if ch.Size > maxChunkSize {
+			maxChunkSize = ch.Size
+		}
+	}
+	freeBufs := make(chan []byte, 2)
+	if maxChunkSize > 0 {
+		freeBufs <- make([]byte, maxChunkSize)
+		if len(chunks) > 1 {
+			freeBufs <- make([]byte, maxChunkSize)
+		}
+	}
+
 	prefetchCtx, cancelPrefetch := context.WithCancel(ctx)
 	defer cancelPrefetch()
 	prefCh := make(chan prefetchedChunk, 1)
 	go func() {
 		defer close(prefCh)
 		for _, ch := range chunks {
-			if prefetchCtx.Err() != nil {
+			var raw []byte
+			select {
+			case raw = <-freeBufs:
+			case <-prefetchCtx.Done():
 				return
 			}
-			buf := make([]byte, ch.Size)
+			buf := raw[:ch.Size]
 			n, rErr := f.ReadAt(buf, ch.Offset)
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
 				select {
-				case prefCh <- prefetchedChunk{chunk: ch, err: rErr}:
+				case prefCh <- prefetchedChunk{chunk: ch, rawBuf: raw, err: rErr}:
 				case <-prefetchCtx.Done():
 				}
 				return
 			}
 			select {
-			case prefCh <- prefetchedChunk{chunk: ch, data: buf[:n]}:
+			case prefCh <- prefetchedChunk{chunk: ch, data: buf[:n], rawBuf: raw}:
 			case <-prefetchCtx.Done():
 				return
 			}
@@ -964,6 +998,13 @@ func (u *DriverUploader) uploadMultipartOSS(
 		}
 		parts = append(parts, part)
 		uploaded += int64(len(item.data))
+		// 上传完毕归还缓冲区供预读协程复用。
+		if item.rawBuf != nil {
+			select {
+			case freeBufs <- item.rawBuf:
+			case <-prefetchCtx.Done():
+			}
+		}
 		elapsed := time.Since(startedAt).Seconds()
 		var speed int64
 		if elapsed > 0 {

@@ -153,3 +153,45 @@ func TestBuildFuseMountOpts_DarwinFuseT(t *testing.T) {
 		t.Fatalf("macFUSE opts should not include nobrowse: %v", mfOpts)
 	}
 }
+
+type stubActiveMount struct {
+	err   error
+	calls atomic.Int32
+}
+
+func (s *stubActiveMount) Unmount() error {
+	s.calls.Add(1)
+	return s.err
+}
+
+func TestManager_UnmountFailurePreservesActiveStateAndAllowsRetry(t *testing.T) {
+	mgr := NewManager(nil, nil)
+	active := &stubActiveMount{err: errors.New("volume busy")}
+	mgr.mu.Lock()
+	mgr.records["m1"] = &mountRecord{
+		spec:    Spec{ID: "m1", Name: "YM-DRIVE", MountPoint: "X:"},
+		mounted: true,
+		backend: "fuse",
+		active:  active,
+	}
+	mgr.mu.Unlock()
+
+	if err := mgr.UnmountID("m1"); err == nil {
+		t.Fatalf("expected busy unmount error")
+	}
+	if !mgr.Status().Mounted {
+		t.Fatalf("expected mount to stay tracked as mounted after failed unmount so user can retry")
+	}
+
+	// 关闭占用程序后再次卸载应成功并释放状态
+	active.err = nil
+	if err := mgr.UnmountAll(); err != nil {
+		t.Fatalf("expected retry UnmountAll to succeed, got %v", err)
+	}
+	if mgr.Status().Mounted {
+		t.Fatalf("expected mount cleared after successful UnmountAll")
+	}
+	if active.calls.Load() != 2 {
+		t.Fatalf("expected 2 unmount attempts, got %d", active.calls.Load())
+	}
+}

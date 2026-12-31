@@ -68,9 +68,10 @@ type ChunkCache struct {
 	ll          *list.List
 	items       map[chunkKey]*list.Element
 	inflight    map[chunkKey]*inflightCall
-	seqMap      map[string]*seqTrackEntry
-	seqLRU      *list.List
-	netSem      chan struct{}
+	seqMap          map[string]*seqTrackEntry
+	seqLRU          *list.List
+	prefetchCancels map[string]context.CancelFunc
+	netSem          chan struct{}
 	prefetchSem chan struct{}
 	hits        uint64
 	misses      uint64
@@ -123,9 +124,10 @@ func NewChunkCache(api provider.Provider, streamClient *http.Client, disk *DiskC
 		ll:           list.New(),
 		items:        make(map[chunkKey]*list.Element),
 		inflight:     make(map[chunkKey]*inflightCall),
-		seqMap:       make(map[string]*seqTrackEntry),
-		seqLRU:       list.New(),
-		netSem:       make(chan struct{}, 3),
+		seqMap:          make(map[string]*seqTrackEntry),
+		seqLRU:          list.New(),
+		prefetchCancels: make(map[string]context.CancelFunc),
+		netSem:          make(chan struct{}, 3),
 		prefetchSem:  make(chan struct{}, 2),
 		bgCtx:        bgCtx,
 		bgCancel:     bgCancel,
@@ -194,6 +196,10 @@ func (c *ChunkCache) clearLocked() {
 	clear(c.items)
 	clear(c.seqMap)
 	c.seqLRU.Init()
+	for k, cancelFn := range c.prefetchCancels {
+		cancelFn()
+		delete(c.prefetchCancels, k)
+	}
 	c.usedBytes = 0
 }
 
@@ -229,9 +235,10 @@ func (c *ChunkCache) currentReadSpeed() int64 {
 		return 0
 	}
 	var sum int64
-	for i := int64(0); i < 5; i++ {
-		if nowSec-(c.speedSec-i) < 5 {
-			sum += c.speedWin[(nowSec-i+5)%5]
+	for offset := int64(0); offset < 5; offset++ {
+		ts := c.speedSec - offset
+		if nowSec-ts >= 0 && nowSec-ts < 5 {
+			sum += c.speedWin[(ts%5+5)%5]
 		}
 	}
 	return sum / 5
@@ -341,6 +348,13 @@ func (c *ChunkCache) ReadAt(ctx context.Context, pickCode string, fileSize int64
 	chunkSize := c.chunkSize
 	readAhead := c.readAhead
 	sequential := c.detectAndTrackSequentialLocked(pickCode, offset, toRead, chunkSize)
+	if !sequential {
+		// 播放器发生跳转 seek 时立即取消该文件旧偏移的后台预读，释放 netSem 优先服务前台拖动。
+		if cancelFn, ok := c.prefetchCancels[pickCode]; ok {
+			cancelFn()
+			delete(c.prefetchCancels, pickCode)
+		}
+	}
 	throttledFn := c.isThrottled
 	c.mu.Unlock()
 
@@ -364,8 +378,8 @@ func (c *ChunkCache) ReadAt(ctx context.Context, pickCode string, fileSize int64
 		n := copy(dst[totalRead:int(toRead)], data[innerOffset:])
 		totalRead += n
 
-		// 仅在顺序读取且未触发限频退避时触发并发预读。
-		if sequential && readAhead > 0 && idx*chunkSize+int64(len(data)) < fileSize {
+		// 仅在顺序读取、处于分片起始或跨越分片边界且未触发限频退避时触发并发预读，避免 64KB 小读反复争抢 c.mu。
+		if sequential && readAhead > 0 && (innerOffset == 0 || totalRead == n) && idx*chunkSize+int64(len(data)) < fileSize {
 			if throttledFn == nil || !throttledFn() {
 				for ahead := 1; ahead <= readAhead; ahead++ {
 					nextIdx := idx + int64(ahead)
@@ -395,6 +409,18 @@ func (c *ChunkCache) prefetch(pickCode string, fileSize, idx, chunkSize int64) {
 		c.mu.Unlock()
 		return
 	}
+	prefParent, prefCancel := context.WithCancel(c.bgCtx)
+	if prev, ok := c.prefetchCancels[pickCode]; ok {
+		// 保留链式取消：当 seek 取消当前文件预读时，新旧预读一并取消。
+		prevFn := prev
+		newFn := prefCancel
+		c.prefetchCancels[pickCode] = func() {
+			prevFn()
+			newFn()
+		}
+	} else {
+		c.prefetchCancels[pickCode] = prefCancel
+	}
 	c.mu.Unlock()
 
 	select {
@@ -403,11 +429,13 @@ func (c *ChunkCache) prefetch(pickCode string, fileSize, idx, chunkSize int64) {
 		go func() {
 			defer c.wg.Done()
 			defer func() { <-c.prefetchSem }()
-			bgCtx, cancel := context.WithTimeout(provider.WithPriority(c.bgCtx, provider.PriorityLow), prefetchChunkTimeout)
+			defer prefCancel()
+			bgCtx, cancel := context.WithTimeout(provider.WithPriority(prefParent, provider.PriorityLow), prefetchChunkTimeout)
 			defer cancel()
 			_, _ = c.getChunk(bgCtx, pickCode, fileSize, idx, chunkSize, true)
 		}()
 	default:
+		prefCancel()
 	}
 }
 

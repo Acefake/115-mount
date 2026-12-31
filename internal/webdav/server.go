@@ -725,7 +725,7 @@ func (v *vfsReadSeeker) Read(p []byte) (int, error) {
 		}
 		return n, err
 	}
-	if n == 0 && v.offset >= v.node.Entry.Size {
+	if n == 0 {
 		return 0, io.EOF
 	}
 	return n, nil

@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -117,18 +118,25 @@ func main() {
 	defer cancel()
 
 	var srv *http.Server
+	var cleanupOnce sync.Once
 	cleanup := func() {
-		cancel()
-		_ = mounter.UnmountAll()
-		uploads.Close()
-		staging.Close()
-		chunkCache.Close()
-		cachedClient.Close()
-		if srv != nil {
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer shutCancel()
-			_ = srv.Shutdown(shutCtx)
-		}
+		cleanupOnce.Do(func() {
+			// 先停止对外 HTTP 入口，避免关闭暂存/队列后仍有 WebDAV/Admin 请求写入。
+			if srv != nil {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				err := srv.Shutdown(shutCtx)
+				shutCancel()
+				if err != nil {
+					_ = srv.Close()
+				}
+			}
+			cancel()
+			_ = mounter.UnmountAll()
+			uploads.Close()
+			staging.Close()
+			chunkCache.Close()
+			cachedClient.Close()
+		})
 	}
 
 	upd := updater.New(version, updater.DefaultRepo, cleanup)
@@ -200,18 +208,29 @@ func main() {
 
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("HTTP 服务异常退出: %v", err)
+			log.Printf("HTTP 服务异常退出: %v", err)
+			cleanup()
+			os.Exit(1)
 		}
 	}()
 
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
 	if *headless {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
 		log.Println("正在优雅退出并卸载挂载点…")
 		cleanup()
 		return
 	}
+
+	// GUI/托盘模式下同样监听终止信号，防止被 SIGTERM / Ctrl+C 结束时遗留挂载盘符或丢失暂存清单。
+	go func() {
+		<-sigCh
+		log.Println("收到系统退出信号，正在优雅卸载并退出…")
+		cleanup()
+		os.Exit(0)
+	}()
 
 	app := &tray.App{
 		Version:  version,

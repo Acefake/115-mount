@@ -1252,6 +1252,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleMount(w http.ResponseWriter, r *http.Request) {
+	s.modeMu.Lock()
+	defer s.modeMu.Unlock()
 	var body struct {
 		MountPoint string `json:"mount_point"`
 		RootCID    string `json:"root_cid"`
@@ -1290,6 +1292,8 @@ func (s *Server) handleMount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUnmount(w http.ResponseWriter, _ *http.Request) {
+	s.modeMu.Lock()
+	defer s.modeMu.Unlock()
 	if err := s.d.Mounter.UnmountAll(); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

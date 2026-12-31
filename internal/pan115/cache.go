@@ -276,8 +276,13 @@ func (cc *CachedClient) loadDirSnapshot(ctx context.Context, cid string, needEnt
 		entries, err := cc.client.ListDir(fetchCtx, cid)
 		var byName map[string]Entry
 		var pos map[string]int
+		var cachedEntries []Entry
+		var cachedByName map[string]Entry
 		if err == nil {
 			byName, pos = buildByName(entries)
+			// 提前在锁外克隆缓存快照，避免万级目录拷贝阻塞全局 cc.mu。
+			cachedEntries = cloneEntries(entries)
+			cachedByName = cloneByName(byName)
 		}
 
 		cc.mu.Lock()
@@ -286,9 +291,6 @@ func (cc *CachedClient) loadDirSnapshot(ctx context.Context, cid string, needEnt
 		flight.byName = byName
 		flight.err = err
 		if err == nil && cc.client.CookieGen() == cGen && cc.dirVersionLocked(cid) == dGen {
-			// 存入缓存项独立拷贝，与只读 flight 快照解耦，允许 UpsertDirEntry 在锁内 O(1) 原地更新。
-			cachedEntries := cloneEntries(entries)
-			cachedByName := cloneByName(byName)
 			cc.putDirItemLocked(cid, cachedEntries, cachedByName, pos, cGen, dGen)
 		}
 		close(flight.done)

@@ -37,7 +37,9 @@ func (w *webdavActiveMount) Unmount() error {
 	out, err := cmd.CombinedOutput()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer shutCancel()
-	_ = w.srv.Shutdown(shutCtx)
+	if sErr := w.srv.Shutdown(shutCtx); sErr != nil {
+		_ = w.srv.Close()
+	}
 	_ = w.ln.Close()
 	cleanupDriveLabelKeys(w.mountPointID, w.mountPointAlt)
 	if err != nil {
@@ -107,6 +109,7 @@ func tryMountWebDAVFallback(m *Manager, spec Spec) (activeMount, error) {
 	srv := &http.Server{
 		Handler:           wrapLoopbackPrefixHandler(prefix, dav),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
