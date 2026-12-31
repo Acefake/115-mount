@@ -407,3 +407,185 @@ func TestCachedClient_URLSingleflightAndSpaceCache(t *testing.T) {
 		t.Fatalf("expected 1 Space upstream call via singleflight+TTL, got %d", spaceCalls.Load())
 	}
 }
+
+func TestCachedClient_UpsertDirEntryAndListDirRecent(t *testing.T) {
+	var listCalls atomic.Int32
+	var recentLimit string
+	var recentOffset string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		listCalls.Add(1)
+		q := r.URL.Query()
+		if q.Get("limit") == "50" {
+			recentLimit = q.Get("limit")
+			recentOffset = q.Get("offset")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"count": 8000,
+				"data": []map[string]any{
+					{"fid": "999", "n": "newest.jpg", "s": 4096, "pc": "pc999", "te": 1700000999},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"state": true,
+			"count": 1,
+			"data": []map[string]any{
+				{"fid": "1", "n": "initial.txt", "s": 100, "pc": "pc1", "te": 1700000001},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	raw := NewClient("UID=1; CID=2", 0)
+	raw.SetBaseURL(srv.URL)
+	cc := NewCachedClient(raw, time.Minute, time.Hour)
+	defer cc.Close()
+
+	// 1. 首次 ListDir 缓存目录 0
+	entries, err := cc.ListDir(context.Background(), "0")
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("initial ListDir failed: len=%d err=%v", len(entries), err)
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected 1 ListDir call, got %d", listCalls.Load())
+	}
+
+	// 2. 连续 Upsert 新文件与覆写旧文件，均不得触发额外 ListDir 回源
+	cc.UpsertDirEntry("0", Entry{ID: "2", Name: "added.jpg", Size: 2048, PickCode: "pc2", ModTime: time.Unix(1700000002, 0)})
+	cc.UpsertDirEntry("0", Entry{ID: "1", Name: "initial.txt", Size: 512, PickCode: "pc1-new", ModTime: time.Unix(1700000003, 0)})
+
+	e, ok, err := cc.LookupEntry(context.Background(), "0", "added.jpg")
+	if err != nil || !ok || e.ID != "2" || e.Size != 2048 {
+		t.Fatalf("LookupEntry added.jpg failed: ok=%v e=%+v err=%v", ok, e, err)
+	}
+	e2, ok2, err := cc.LookupEntry(context.Background(), "0", "initial.txt")
+	if err != nil || !ok2 || e2.Size != 512 || e2.PickCode != "pc1-new" {
+		t.Fatalf("LookupEntry updated initial.txt failed: ok=%v e=%+v err=%v", ok2, e2, err)
+	}
+	all, err := cc.ListDir(context.Background(), "0")
+	if err != nil || len(all) != 2 {
+		t.Fatalf("expected 2 entries in cached dir, got len=%d err=%v", len(all), err)
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected zero extra ListDir calls after UpsertDirEntry, got %d", listCalls.Load())
+	}
+
+	// 3. ListDirRecent 仅请求第 1 页（即使 count=8000 也不翻页）
+	recent, err := raw.ListDirRecent(context.Background(), "0", 50)
+	if err != nil || len(recent) != 1 || recent[0].Name != "newest.jpg" {
+		t.Fatalf("ListDirRecent failed: recent=%+v err=%v", recent, err)
+	}
+	if recentLimit != "50" || recentOffset != "0" {
+		t.Fatalf("expected single-page offset=0 limit=50, got offset=%s limit=%s", recentOffset, recentLimit)
+	}
+	if listCalls.Load() != 2 {
+		t.Fatalf("expected exactly 1 HTTP request for ListDirRecent, total calls=%d", listCalls.Load())
+	}
+}
+
+func TestCachedClient_PlaceholderIDResolutionAndInflightGenGuard(t *testing.T) {
+	var deletedFID string
+	var renamedKey string
+	var movedFID string
+	var listCalls atomic.Int32
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files":
+			n := listCalls.Add(1)
+			if r.URL.Query().Get("limit") == "50" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"state": true,
+					"count": 1,
+					"data": []map[string]any{
+						{"fid": "7777", "n": "rapid.bin", "s": 100, "pc": "pick777", "te": 1700000777},
+					},
+				})
+				return
+			}
+			if n == 1 {
+				close(firstStarted)
+				<-releaseFirst
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"state": true,
+					"count": 1,
+					"data": []map[string]any{
+						{"fid": "1", "n": "stale.txt", "s": 10, "pc": "pc1", "te": 1700000001},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"count": 1,
+				"data": []map[string]any{
+					{"fid": "7777", "n": "rapid.bin", "s": 100, "pc": "pick777", "te": 1700000777},
+				},
+			})
+		case "/rb/delete":
+			_ = r.ParseForm()
+			deletedFID = r.FormValue("fid[0]")
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true})
+		case "/files/batch_rename":
+			_ = r.ParseForm()
+			for k := range r.PostForm {
+				if strings.HasPrefix(k, "files_new_name[") {
+					renamedKey = k
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true})
+		case "/files/move":
+			_ = r.ParseForm()
+			movedFID = r.FormValue("fid[0]")
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	raw := NewClient("UID=1; CID=2", 0)
+	raw.SetBaseURL(srv.URL)
+	cc := NewCachedClient(raw, time.Minute, time.Hour)
+	defer cc.Close()
+
+	// 1. 验证未缓存目录在途 ListDir 时调用 UpsertDirEntry 会递增代际，阻断旧快照写入缓存。
+	done := make(chan struct{})
+	go func() {
+		_, _ = cc.ListDir(context.Background(), "20")
+		close(done)
+	}()
+	<-firstStarted
+	cc.UpsertDirEntry("20", Entry{ID: "pc:pick777", Name: "rapid.bin", Size: 100, PickCode: "pick777"})
+	close(releaseFirst)
+	<-done
+
+	e, ok, err := cc.LookupEntry(context.Background(), "20", "rapid.bin")
+	if err != nil || !ok || e.ID != "7777" {
+		t.Fatalf("expected fresh listing after mid-flight UpsertDirEntry, got ok=%v e=%+v err=%v", ok, e, err)
+	}
+
+	// 2. 验证 Delete / Rename / Move 遇到 "pc:pick777" 占位 ID 时透明解析为真实 fid="7777"
+	if err := cc.Rename(context.Background(), "20", "pc:pick777", "renamed.bin"); err != nil {
+		t.Fatalf("Rename with placeholder ID failed: %v", err)
+	}
+	if renamedKey != "files_new_name[7777]" {
+		t.Fatalf("expected Rename to resolve real fid 7777, got %q", renamedKey)
+	}
+	if err := cc.Move(context.Background(), "20", "pc:pick777", "30"); err != nil {
+		t.Fatalf("Move with placeholder ID failed: %v", err)
+	}
+	if movedFID != "7777" {
+		t.Fatalf("expected Move to resolve real fid 7777, got %q", movedFID)
+	}
+	if err := cc.Delete(context.Background(), "20", "pc:pick777"); err != nil {
+		t.Fatalf("Delete with placeholder ID failed: %v", err)
+	}
+	if deletedFID != "7777" {
+		t.Fatalf("expected Delete to resolve real fid 7777, got %q", deletedFID)
+	}
+}

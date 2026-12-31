@@ -2,7 +2,9 @@ package upload
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,7 +137,8 @@ func TestQueue_Batch250ZeroDropAndTransientAutoRetry(t *testing.T) {
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if uploaded.Load() >= totalFiles {
+		stNow := q.Stats()
+		if uploaded.Load() >= totalFiles && stNow.Active == 0 && stNow.Queued == 0 {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -179,5 +182,70 @@ func TestQueue_Batch250ZeroDropAndTransientAutoRetry(t *testing.T) {
 	cur, ok := stRetry.Lookup("0", "retry.txt")
 	if !ok || cur.State != vfs.StagedClean || retryAttempts.Load() != 2 {
 		t.Fatalf("expected auto-retry recovery on rate limit, got ok=%v state=%s attempts=%d", ok, cur.State, retryAttempts.Load())
+	}
+}
+
+func TestQueue_Scale8000BoundedViewAndNoGoroutineExplosion(t *testing.T) {
+	blockCh := make(chan struct{})
+	fb := &fakeBackend{
+		fn: func(ctx context.Context, _, _, _ string, _ func(pan115.UploadProgress)) (pan115.UploadResult, error) {
+			select {
+			case <-blockCh:
+				return pan115.UploadResult{FileID: "f", PickCode: "p"}, nil
+			case <-ctx.Done():
+				return pan115.UploadResult{}, ctx.Err()
+			}
+		},
+	}
+
+	baseGoroutines := runtime.NumGoroutine()
+	q := NewQueueWithBackend(nil, fb, nil, Config{Concurrency: 4, Debounce: 0})
+
+	const total = 8000
+	start := time.Now()
+	for i := 0; i < total; i++ {
+		q.Enqueue("0", fmt.Sprintf("photo-%05d.jpg", i), "/tmp/nonexistent", 1024)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("enqueuing %d tasks took too long: %v", total, elapsed)
+	}
+
+	// 等待 4 个 worker 进入执行态
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if q.Stats().Active == 4 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 8000 个排队任务绝不能派生数千阻塞协程（应仅增加 ~4 个 worker）
+	if delta := runtime.NumGoroutine() - baseGoroutines; delta > 40 {
+		t.Fatalf("goroutine explosion detected: delta=%d (base=%d)", delta, baseGoroutines)
+	}
+
+	st := q.Stats()
+	if st.Total != total || st.Active != 4 || st.Queued != total-4 {
+		t.Fatalf("unexpected stats for 8000 tasks: %+v", st)
+	}
+
+	view := q.ListLimit(120)
+	if len(view) != 120 {
+		t.Fatalf("expected ListLimit(120) to return 120 tasks, got %d", len(view))
+	}
+	activeInView := 0
+	for i := 0; i < 4; i++ {
+		if view[i].State != StateQueued {
+			activeInView++
+		}
+	}
+	if activeInView != 4 {
+		t.Fatalf("expected 4 running tasks prioritized first in ListLimit, got %d", activeInView)
+	}
+
+	closeStart := time.Now()
+	q.Close()
+	if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
+		t.Fatalf("Queue.Close() took too long with 8000 pending tasks: %v", elapsed)
 	}
 }

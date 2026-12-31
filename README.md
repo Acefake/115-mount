@@ -6,7 +6,9 @@
 
 <p align="center">轻量、独立、高性能的 <strong>115 网盘跨平台挂载客户端</strong>（对标迷你版 CloudDrive），支持 <strong>macOS / Windows / Linux / Docker NAS</strong>，内置系统托盘与自动更新。</p>
 
-## 核心特性（v0.4.2）
+## 核心特性（v0.4.3）
+
+- **大批量文件与高速 OSS 上传引擎**：针对 8,000+ 文件批量拷贝场景彻底消除目录 `ListDir`、`manifest.json` 同步刷盘、队列入队与管理页渲染的 O(N²) 瓶颈；上传默认并发提升至 4，采用单趟 SHA1 计算、HTTPS 直连 + 复用 `oss.Bucket`/HTTP 连接池、关闭多余 MD5 临时盘拷贝与本地进度实时上报，并取消 macOS FUSE `Flush` 强制 `fsync`。
 
 - **多设备不顶号登录与会话共享**：按系统自动分配隔离的 115 登录终端通道（Windows 默认支付宝小程序、macOS 默认微信小程序、Linux/NAS 默认电视端），支持在管理面板随时切换 9 种终端通道；已登录设备支持一键「复制凭证」并在其他设备「导入 Cookie」共享同一会话，彻底避免换设备扫码互顶掉线。
 - **Windows 三层自动挂载（含免驱动本地 SMB 3.1.1 直连）**：管理面板与系统托盘一键挂载；优先检测并使用 WinFsp，若安全软件/DLP 拦截内核驱动，在 Windows 11 24H2+ 自动启用内置纯 Go **本地回环 SMB 3.1.1 服务端**（`net use /TCPPORT`，支持 10GB+ 大文件无上限直接打开与任意进度秒拖、AES-128-CMAC 签名认证、盘符直接显示 `YM-DRIVE (X:)`），旧版 Windows 自动回退免驱动 WebDAV 映射。

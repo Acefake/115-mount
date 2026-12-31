@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,16 @@ type Task struct {
 	FinishedAt time.Time `json:"finished_at,omitempty"`
 }
 
+// QueueStats 汇总上传队列各状态计数，供管理面板在万级队列下 O(1) 展示总览。
+type QueueStats struct {
+	Total    int `json:"total"`
+	Queued   int `json:"queued"`
+	Active   int `json:"active"`
+	Done     int `json:"done"`
+	Error    int `json:"error"`
+	Canceled int `json:"canceled"`
+}
+
 // Config 配置异步上传队列的并发与防抖策略。
 type Config struct {
 	Concurrency int
@@ -80,26 +91,36 @@ type Queue struct {
 	mu  sync.RWMutex
 
 	tasks       map[string]*taskRuntime
-	order       []string
+	running     map[string]*taskRuntime  // 当前处于工作协程执行中的任务（最多 concurrency 个），保障 TotalSpeedBPS 与活跃展示 O(1)
+	order       []string                 // 按入队时间正序追加（O(1)），展示时倒序读取；按批惰性压缩
+	terminalQ   []string                 // 进入终态的任务 ID 队列，支持 O(1) 均摊历史裁剪
+	terminalHd  int
+	stats       QueueStats               // 增量维护的各状态计数，保障 Stats() 与入队检查 O(1)
 	activeByStg map[string]string        // stagedID -> taskID
 	stgLocks    map[string]*stgLockEntry // 引用计数串行化同一 stagedID 的真实上传，防止双任务竞态与表泄漏
 
 	debounce    time.Duration
 	concurrency int
-	ch          chan string
-	done        chan struct{}
-	closed      bool
-	wg          sync.WaitGroup
+
+	pendingMu     sync.Mutex
+	pendingCond   *sync.Cond
+	pending       []string // 无界 FIFO 待调度队列，避免超过 1024 文件时产生数千阻塞协程
+	pendingHead   int
+	pendingClosed bool
+
+	done   chan struct{}
+	closed bool
+	wg     sync.WaitGroup
 }
 
-// NewQueue 创建并启动后台上传工作池（兼容旧签名，默认单路无外部暂存）。
+// NewQueue 创建并启动后台上传工作池（兼容旧签名，默认 4 路并发无外部暂存）。
 func NewQueue(api *pan115.CachedClient) *Queue {
 	var backend pan115.UploadBackend
 	if api != nil {
 		backend = pan115.NewDriverUploader(api, pan115.DriverUploaderConfig{PartSizeMB: 16})
 	}
 	return NewQueueWithBackend(api, backend, nil, Config{
-		Concurrency: 2,
+		Concurrency: 4,
 		Debounce:    2 * time.Second,
 	})
 }
@@ -108,7 +129,7 @@ func NewQueue(api *pan115.CachedClient) *Queue {
 func NewQueueWithBackend(api *pan115.CachedClient, backend pan115.UploadBackend, staging *vfs.StagingStore, cfg Config) *Queue {
 	conc := cfg.Concurrency
 	if conc < 1 {
-		conc = 2
+		conc = 4
 	}
 	if conc > 8 {
 		conc = 8
@@ -123,13 +144,14 @@ func NewQueueWithBackend(api *pan115.CachedClient, backend pan115.UploadBackend,
 		staging:     staging,
 		onUploaded:  cfg.OnUploaded,
 		tasks:       make(map[string]*taskRuntime),
+		running:     make(map[string]*taskRuntime),
 		activeByStg: make(map[string]string),
 		stgLocks:    make(map[string]*stgLockEntry),
 		debounce:    debounce,
 		concurrency: conc,
-		ch:          make(chan string, 1024),
 		done:        make(chan struct{}),
 	}
+	q.pendingCond = sync.NewCond(&q.pendingMu)
 	for i := 0; i < conc; i++ {
 		q.wg.Add(1)
 		go q.worker()
@@ -190,6 +212,35 @@ func (q *Queue) EnqueueStaged(entry vfs.StagedEntry, debounce bool) Task {
 	return q.enqueueInternal(entry.ID, entry.Generation, entry.ParentCID, entry.Name, entry.LocalPath, entry.Size, debounce)
 }
 
+func (q *Queue) accountStateLocked(st TaskState, delta int) {
+	q.stats.Total += delta
+	switch st {
+	case StateQueued:
+		q.stats.Queued += delta
+	case StateHashing, StateRapidCheck, StateUploading, StateCompleting:
+		q.stats.Active += delta
+	case StateDone:
+		q.stats.Done += delta
+	case StateError:
+		q.stats.Error += delta
+	case StateCanceled:
+		q.stats.Canceled += delta
+	}
+}
+
+func (q *Queue) setStateLocked(rt *taskRuntime, next TaskState) {
+	if rt.task.State == next {
+		return
+	}
+	wasTerminal := isTerminalState(rt.task.State)
+	q.accountStateLocked(rt.task.State, -1)
+	rt.task.State = next
+	q.accountStateLocked(next, 1)
+	if !wasTerminal && isTerminalState(next) {
+		q.terminalQ = append(q.terminalQ, rt.task.ID)
+	}
+}
+
 func (q *Queue) enqueueInternal(stagedID string, gen uint64, parentCID, fileName, localPath string, size int64, useDebounce bool) Task {
 	id := fmt.Sprintf("up-%d-%d", time.Now().Unix(), q.seq.Add(1))
 	t := &Task{
@@ -221,7 +272,7 @@ func (q *Queue) enqueueInternal(stagedID string, gen uint64, parentCID, fileName
 				prevTimer = oldRT.timer
 				oldRT.timer = nil
 				if isActiveState(oldRT.task.State) {
-					oldRT.task.State = StateCanceled
+					q.setStateLocked(oldRT, StateCanceled)
 					oldRT.task.Error = "已被新版本覆盖"
 					oldRT.task.FinishedAt = time.Now()
 					oldRT.task.SpeedBPS = 0
@@ -231,7 +282,8 @@ func (q *Queue) enqueueInternal(stagedID string, gen uint64, parentCID, fileName
 		q.activeByStg[stagedID] = id
 	}
 	q.tasks[id] = rt
-	q.order = append([]string{id}, q.order...)
+	q.accountStateLocked(t.State, 1)
+	q.order = append(q.order, id)
 	q.trimHistoryLocked()
 	wait := time.Duration(0)
 	if useDebounce {
@@ -278,51 +330,61 @@ func (q *Queue) dispatch(id string) {
 	if closed || !isQueued {
 		return
 	}
-	select {
-	case <-q.done:
+	q.pendingMu.Lock()
+	if q.pendingClosed {
+		q.pendingMu.Unlock()
 		return
-	case q.ch <- id:
-	default:
-		go func() {
-			select {
-			case <-q.done:
-				return
-			case q.ch <- id:
-			}
-		}()
 	}
+	q.pending = append(q.pending, id)
+	q.pendingCond.Signal()
+	q.pendingMu.Unlock()
 }
 
 // trimHistoryLocked 仅裁剪已结束的终态历史记录（最多保留 200 条终态），绝不删除排队中或上传中的活跃任务。
+// 借助 terminalQ 实现 O(1) 均摊裁剪，仅在 order 中死条目累积超过 256 时批量压缩一次切片。
 func (q *Queue) trimHistoryLocked() {
 	const maxTerminalHistory = 200
-	terminalCount := 0
-	for _, id := range q.order {
-		if rt, ok := q.tasks[id]; ok && isTerminalState(rt.task.State) {
-			terminalCount++
-		}
-	}
+	terminalCount := q.stats.Done + q.stats.Error + q.stats.Canceled
 	if terminalCount <= maxTerminalHistory {
 		return
 	}
 	toDrop := terminalCount - maxTerminalHistory
-	// 从尾部（最旧）开始删除终态记录。
-	for i := len(q.order) - 1; i >= 0 && toDrop > 0; i-- {
-		id := q.order[i]
+	for toDrop > 0 && q.terminalHd < len(q.terminalQ) {
+		id := q.terminalQ[q.terminalHd]
+		q.terminalQ[q.terminalHd] = ""
+		q.terminalHd++
 		rt, ok := q.tasks[id]
-		if !ok {
-			q.order = append(q.order[:i], q.order[i+1:]...)
-			continue
-		}
-		if !isTerminalState(rt.task.State) {
+		if !ok || !isTerminalState(rt.task.State) {
 			continue
 		}
 		if rt.timer != nil {
 			rt.timer.Stop()
+			rt.timer = nil
 		}
+		q.accountStateLocked(rt.task.State, -1)
 		delete(q.tasks, id)
-		q.order = append(q.order[:i], q.order[i+1:]...)
 		toDrop--
+	}
+	if q.terminalHd >= len(q.terminalQ) {
+		q.terminalQ = q.terminalQ[:0]
+		q.terminalHd = 0
+	} else if q.terminalHd >= 512 && q.terminalHd*2 >= len(q.terminalQ) {
+		rem := len(q.terminalQ) - q.terminalHd
+		copy(q.terminalQ[:rem], q.terminalQ[q.terminalHd:])
+		for i := rem; i < len(q.terminalQ); i++ {
+			q.terminalQ[i] = ""
+		}
+		q.terminalQ = q.terminalQ[:rem]
+		q.terminalHd = 0
+	}
+	if len(q.order) > len(q.tasks)+256 {
+		kept := make([]string, 0, len(q.tasks))
+		for _, id := range q.order {
+			if _, ok := q.tasks[id]; ok {
+				kept = append(kept, id)
+			}
+		}
+		q.order = kept
 	}
 }
 
@@ -360,7 +422,7 @@ func (q *Queue) Cancel(id string) error {
 	cancelFn = rt.cancel
 	timer = rt.timer
 	rt.timer = nil
-	rt.task.State = StateCanceled
+	q.setStateLocked(rt, StateCanceled)
 	rt.task.Error = "已手动取消"
 	rt.task.SpeedBPS = 0
 	rt.task.FinishedAt = time.Now()
@@ -369,6 +431,7 @@ func (q *Queue) Cancel(id string) error {
 	if stagedID != "" && q.activeByStg[stagedID] == id {
 		delete(q.activeByStg, stagedID)
 	}
+	q.trimHistoryLocked()
 	q.mu.Unlock()
 
 	if timer != nil {
@@ -388,6 +451,10 @@ func (q *Queue) Retry(id string) error {
 	var prevCancel context.CancelFunc
 	var prevTimer *time.Timer
 	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return errors.New("上传队列已关闭")
+	}
 	rt, ok := q.tasks[id]
 	if !ok {
 		q.mu.Unlock()
@@ -403,14 +470,17 @@ func (q *Queue) Retry(id string) error {
 				prevCancel = activeRT.cancel
 				prevTimer = activeRT.timer
 				activeRT.timer = nil
-				activeRT.task.State = StateCanceled
-				activeRT.task.Error = "已被重试任务替代"
-				activeRT.task.FinishedAt = time.Now()
+				if isActiveState(activeRT.task.State) {
+					q.setStateLocked(activeRT, StateCanceled)
+					activeRT.task.Error = "已被重试任务替代"
+					activeRT.task.SpeedBPS = 0
+					activeRT.task.FinishedAt = time.Now()
+				}
 			}
 		}
 		q.activeByStg[rt.task.StagedID] = id
 	}
-	rt.task.State = StateQueued
+	q.setStateLocked(rt, StateQueued)
 	rt.task.Error = ""
 	rt.task.Uploaded = 0
 	rt.task.SpeedBPS = 0
@@ -438,6 +508,7 @@ func (q *Queue) ClearDone() int {
 			continue
 		}
 		if rt.task.State == StateDone || rt.task.State == StateCanceled {
+			q.accountStateLocked(rt.task.State, -1)
 			delete(q.tasks, id)
 			removed++
 			continue
@@ -448,12 +519,19 @@ func (q *Queue) ClearDone() int {
 	return removed
 }
 
-// TotalSpeedBPS 返回当前所有正在上传任务的实时总速率（字节/秒）。
+// Stats 返回队列各状态汇总计数（O(1)）。
+func (q *Queue) Stats() QueueStats {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.stats
+}
+
+// TotalSpeedBPS 返回当前所有正在上传任务的实时总速率（字节/秒，O(concurrency)）。
 func (q *Queue) TotalSpeedBPS() int64 {
 	q.mu.RLock()
 	defer q.mu.RUnlock()
 	var sum int64
-	for _, rt := range q.tasks {
+	for _, rt := range q.running {
 		if rt.task.State == StateUploading {
 			sum += rt.task.SpeedBPS
 		}
@@ -466,9 +544,82 @@ func (q *Queue) List() []Task {
 	q.mu.RLock()
 	defer q.mu.RUnlock()
 	out := make([]Task, 0, len(q.order))
-	for _, id := range q.order {
-		if rt, ok := q.tasks[id]; ok {
+	for i := len(q.order) - 1; i >= 0; i-- {
+		if rt, ok := q.tasks[q.order[i]]; ok {
 			out = append(out, *rt.task)
+		}
+	}
+	return out
+}
+
+// ListLimit 返回有界的上传任务视图（默认优先展示全部进行中任务、失败任务，再补充最近排队与终态任务，避免万级队列下前端卡死）。
+func (q *Queue) ListLimit(limit int) []Task {
+	if limit <= 0 {
+		return q.List()
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	out := make([]Task, 0, min(limit, len(q.order)))
+	added := make(map[string]struct{}, min(limit, len(q.order)))
+
+	// 1. 优先展示所有正在执行的任务（上传中/秒传校验/哈希/落盘），按创建时间稳定排序，避免面板每 3 秒抖动换位。
+	if len(q.running) > 0 {
+		active := make([]Task, 0, len(q.running))
+		for _, rt := range q.running {
+			if isActiveState(rt.task.State) {
+				active = append(active, *rt.task)
+			}
+		}
+		sort.Slice(active, func(i, j int) bool {
+			if !active[i].CreatedAt.Equal(active[j].CreatedAt) {
+				return active[i].CreatedAt.After(active[j].CreatedAt)
+			}
+			return active[i].ID > active[j].ID
+		})
+		for _, t := range active {
+			if len(out) >= limit {
+				break
+			}
+			out = append(out, t)
+			added[t.ID] = struct{}{}
+		}
+	}
+	// 2. 其次展示失败任务（仅在存在失败任务时扫描，便于用户一眼发现并重试）
+	if q.stats.Error > 0 {
+		for i := len(q.order) - 1; i >= 0 && len(out) < limit; i-- {
+			id := q.order[i]
+			if _, dup := added[id]; dup {
+				continue
+			}
+			if rt, ok := q.tasks[id]; ok && rt.task.State == StateError {
+				out = append(out, *rt.task)
+				added[id] = struct{}{}
+			}
+		}
+	}
+	// 3. 接着展示最早即将出队的一批排队任务（正序前若干条）与最新终态记录（倒序）
+	if q.stats.Queued > 0 {
+		for i := 0; i < len(q.order) && len(out) < limit; i++ {
+			id := q.order[i]
+			if _, dup := added[id]; dup {
+				continue
+			}
+			if rt, ok := q.tasks[id]; ok && rt.task.State == StateQueued {
+				out = append(out, *rt.task)
+				added[id] = struct{}{}
+			}
+		}
+	}
+	if q.stats.Done+q.stats.Canceled > 0 {
+		for i := len(q.order) - 1; i >= 0 && len(out) < limit; i-- {
+			id := q.order[i]
+			if _, dup := added[id]; dup {
+				continue
+			}
+			if rt, ok := q.tasks[id]; ok && isTerminalState(rt.task.State) {
+				out = append(out, *rt.task)
+				added[id] = struct{}{}
+			}
 		}
 	}
 	return out
@@ -501,18 +652,50 @@ func (q *Queue) Close() {
 		fn()
 	}
 	close(q.done)
+	q.pendingMu.Lock()
+	q.pendingClosed = true
+	q.pending = nil
+	q.pendingHead = 0
+	q.pendingCond.Broadcast()
+	q.pendingMu.Unlock()
 	q.wg.Wait()
+}
+
+func (q *Queue) popPending() (string, bool) {
+	q.pendingMu.Lock()
+	defer q.pendingMu.Unlock()
+	for q.pendingHead >= len(q.pending) && !q.pendingClosed {
+		q.pendingCond.Wait()
+	}
+	if q.pendingClosed {
+		return "", false
+	}
+	id := q.pending[q.pendingHead]
+	q.pending[q.pendingHead] = "" // 释放字符串引用便于 GC
+	q.pendingHead++
+	if q.pendingHead >= len(q.pending) {
+		q.pending = q.pending[:0]
+		q.pendingHead = 0
+	} else if q.pendingHead >= 1024 && q.pendingHead*2 >= len(q.pending) {
+		rem := len(q.pending) - q.pendingHead
+		copy(q.pending[:rem], q.pending[q.pendingHead:])
+		for i := rem; i < len(q.pending); i++ {
+			q.pending[i] = ""
+		}
+		q.pending = q.pending[:rem]
+		q.pendingHead = 0
+	}
+	return id, true
 }
 
 func (q *Queue) worker() {
 	defer q.wg.Done()
 	for {
-		select {
-		case <-q.done:
+		id, ok := q.popPending()
+		if !ok {
 			return
-		case id := <-q.ch:
-			q.process(id)
 		}
+		q.process(id)
 	}
 }
 
@@ -548,13 +731,14 @@ func (q *Queue) process(id string) {
 
 	q.mu.Lock()
 	rt, ok := q.tasks[id]
-	if !ok || rt.task.State != StateQueued {
+	if q.closed || !ok || rt.task.State != StateQueued {
 		q.mu.Unlock()
 		cancel()
 		return
 	}
 	rt.cancel = cancel
-	rt.task.State = StateHashing
+	q.setStateLocked(rt, StateHashing)
+	q.running[id] = rt
 	stagedID := rt.task.StagedID
 	gen := rt.task.Generation
 	parentCID := rt.task.ParentCID
@@ -565,6 +749,7 @@ func (q *Queue) process(id string) {
 	defer func() {
 		cancel()
 		q.mu.Lock()
+		delete(q.running, id)
 		if cur, exists := q.tasks[id]; exists {
 			cur.cancel = nil
 		}
@@ -617,13 +802,13 @@ func (q *Queue) process(id string) {
 			}
 			switch p.Stage {
 			case "hashing":
-				cur.task.State = StateHashing
+				q.setStateLocked(cur, StateHashing)
 			case "rapid_check":
-				cur.task.State = StateRapidCheck
+				q.setStateLocked(cur, StateRapidCheck)
 			case "uploading":
-				cur.task.State = StateUploading
+				q.setStateLocked(cur, StateUploading)
 			case "completing":
-				cur.task.State = StateCompleting
+				q.setStateLocked(cur, StateCompleting)
 			}
 			if p.Total > 0 {
 				cur.task.Size = p.Total
@@ -681,7 +866,11 @@ func (q *Queue) process(id string) {
 				}()
 			}
 		}
-		if !q.staging.MarkClean(stagedID, gen, res.FileID, res.PickCode) {
+		remoteID := res.FileID
+		if remoteID == "" && res.PickCode != "" {
+			remoteID = "pc:" + res.PickCode
+		}
+		if !q.staging.MarkClean(stagedID, gen, remoteID, res.PickCode) {
 			q.markCanceled(id, "文件已被新版本取代")
 			return
 		}
@@ -699,7 +888,7 @@ func (q *Queue) process(id string) {
 		cur.task.RapidHit = res.RapidHit
 		cur.task.Uploaded = cur.task.Size
 		cur.task.SpeedBPS = 0
-		cur.task.State = StateDone
+		q.setStateLocked(cur, StateDone)
 		cur.task.FinishedAt = time.Now()
 	}
 	q.trimHistoryLocked()
@@ -710,7 +899,7 @@ func (q *Queue) markCanceled(id, msg string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if cur, ok := q.tasks[id]; ok {
-		cur.task.State = StateCanceled
+		q.setStateLocked(cur, StateCanceled)
 		if cur.task.Error == "" {
 			cur.task.Error = msg
 		}
@@ -727,7 +916,7 @@ func (q *Queue) markErr(id, stagedID string, gen uint64, msg string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if cur, ok := q.tasks[id]; ok && cur.task.State != StateCanceled {
-		cur.task.State = StateError
+		q.setStateLocked(cur, StateError)
 		cur.task.Error = msg
 		cur.task.SpeedBPS = 0
 		cur.task.FinishedAt = time.Now()

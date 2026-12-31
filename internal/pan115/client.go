@@ -509,6 +509,80 @@ func (c *Client) listDirPage(ctx context.Context, q url.Values) (map[string]any,
 	return nil, err
 }
 
+func parseDirEntries(data []any) []Entry {
+	out := make([]Entry, 0, len(data))
+	for _, item := range data {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		fid := asString(m["fid"])
+		isDir := fid == ""
+		id := fid
+		if isDir {
+			id = asString(m["cid"])
+		}
+		name := firstNonEmpty(asString(m["n"]), asString(m["name"]))
+		if id == "" || name == "" {
+			continue
+		}
+		if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+			continue
+		}
+		modTS := toInt64(m["te"])
+		if modTS == 0 {
+			modTS = toInt64(m["t"])
+		}
+		if modTS == 0 {
+			modTS = toInt64(m["tp"])
+		}
+		var modTime time.Time
+		if modTS > 0 {
+			modTime = time.Unix(modTS, 0)
+		} else {
+			modTime = time.Unix(0, 0)
+		}
+		out = append(out, Entry{
+			ID:       id,
+			Name:     name,
+			Size:     toInt64(m["s"]),
+			IsDir:    isDir,
+			PickCode: asString(m["pc"]),
+			ModTime:  modTime,
+		})
+	}
+	return out
+}
+
+// ListDirRecent 仅拉取文件夹 cid 最新修改/上传的前 limit 条记录（单页 1 次 API 请求，避免万级目录上传后反复全量翻页）。
+func (c *Client) ListDirRecent(ctx context.Context, cid string, limit int) ([]Entry, error) {
+	if cid == "" {
+		cid = "0"
+	}
+	if limit <= 0 || limit > dirPageSize {
+		limit = 50
+	}
+	q := url.Values{
+		"aid":              {"1"},
+		"cid":              {cid},
+		"show_dir":         {"1"},
+		"o":                {"user_ptime"},
+		"asc":              {"0"},
+		"offset":           {"0"},
+		"limit":            {strconv.Itoa(limit)},
+		"snap":             {"0"},
+		"record_open_time": {"1"},
+		"fc_mix":           {"0"},
+		"format":           {"json"},
+	}
+	res, err := c.listDirPage(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	data, _ := res["data"].([]any)
+	return parseDirEntries(data), nil
+}
+
 // ListDir 完整列出文件夹 cid 下的所有条目（自动分页，遇到 webapi 405 WAF 自动切换至 aps.115.com/natsort/files.php）。
 func (c *Client) ListDir(ctx context.Context, cid string) ([]Entry, error) {
 	if cid == "" {
@@ -535,46 +609,7 @@ func (c *Client) ListDir(ctx context.Context, cid string) ([]Entry, error) {
 			return nil, err
 		}
 		data, _ := res["data"].([]any)
-		for _, item := range data {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			fid := asString(m["fid"])
-			isDir := fid == ""
-			id := fid
-			if isDir {
-				id = asString(m["cid"])
-			}
-			name := firstNonEmpty(asString(m["n"]), asString(m["name"]))
-			if id == "" || name == "" {
-				continue
-			}
-			if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
-				continue
-			}
-			modTS := toInt64(m["te"])
-			if modTS == 0 {
-				modTS = toInt64(m["t"])
-			}
-			if modTS == 0 {
-				modTS = toInt64(m["tp"])
-			}
-			var modTime time.Time
-			if modTS > 0 {
-				modTime = time.Unix(modTS, 0)
-			} else {
-				modTime = time.Unix(0, 0)
-			}
-			all = append(all, Entry{
-				ID:       id,
-				Name:     name,
-				Size:     toInt64(m["s"]),
-				IsDir:    isDir,
-				PickCode: asString(m["pc"]),
-				ModTime:  modTime,
-			})
-		}
+		all = append(all, parseDirEntries(data)...)
 		offset += len(data)
 		total := toInt64(res["count"])
 		if len(data) < dirPageSize || (total > 0 && int64(offset) >= total) {

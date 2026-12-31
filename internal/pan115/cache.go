@@ -3,6 +3,8 @@ package pan115
 import (
 	"container/list"
 	"context"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +33,7 @@ type dirCacheItem struct {
 	cid        string
 	entries    []Entry
 	byName     map[string]Entry
+	indexByNm  map[string]int
 	cookieGen  uint64
 	dirGen     dirVer
 	freshUntil time.Time
@@ -149,12 +152,14 @@ func (cc *CachedClient) SetTTLs(dirTTL, urlTTL time.Duration) {
 	}
 }
 
-func buildByName(entries []Entry) map[string]Entry {
+func buildByName(entries []Entry) (map[string]Entry, map[string]int) {
 	idx := make(map[string]Entry, len(entries))
-	for _, e := range entries {
+	pos := make(map[string]int, len(entries))
+	for i, e := range entries {
 		idx[e.Name] = e
+		pos[e.Name] = i
 	}
-	return idx
+	return idx, pos
 }
 
 func (cc *CachedClient) dirVersionLocked(cid string) dirVer {
@@ -165,8 +170,9 @@ func (cc *CachedClient) urlVersionLocked(pickCode string) dirVer {
 	return dirVer{global: cc.urlGlobal, local: cc.urlGens[pickCode]}
 }
 
-// loadDirItem 获取目录快照（优先走 RLock 零写锁新鲜命中；否则 SWR 或 singleflight 隔离取消拉取）。
-func (cc *CachedClient) loadDirItem(ctx context.Context, cid string) ([]Entry, map[string]Entry, error) {
+// loadDirSnapshot 统一处理目录读取：needEntries=true 时仅克隆 entries（供 ListDir）；
+// needEntries=false 时仅在锁内 O(1) 查询 lookupName（供 LookupEntry），零整目录拷贝。
+func (cc *CachedClient) loadDirSnapshot(ctx context.Context, cid string, needEntries bool, lookupName string) ([]Entry, Entry, bool, error) {
 	if cid == "" {
 		cid = "0"
 	}
@@ -176,22 +182,27 @@ func (cc *CachedClient) loadDirItem(ctx context.Context, cid string) ([]Entry, m
 
 	// 快速热路径：仅持 RLock，零写锁竞争；每 10 秒限频晋升热点目录至 LRU 头部防止被冷目录淘汰。
 	cc.mu.RLock()
-	if item, ok := cc.dirs[cid]; ok && item.cookieGen == cGen {
-		if now.Before(item.freshUntil) {
-			entries, byName := item.entries, item.byName
-			prevTouch := item.lastTouch.Load()
-			needPromote := nowSec-prevTouch >= 10 && item.lastTouch.CompareAndSwap(prevTouch, nowSec)
-			cc.mu.RUnlock()
-			if needPromote {
-				cc.mu.Lock()
-				if cur, still := cc.dirs[cid]; still && cur == item && cur.lruElem != nil {
-					cc.dirLRU.MoveToFront(cur.lruElem)
-				}
-				cc.mu.Unlock()
-			}
-			cc.dirHits.Add(1)
-			return entries, byName, nil
+	if item, ok := cc.dirs[cid]; ok && item.cookieGen == cGen && now.Before(item.freshUntil) {
+		var entries []Entry
+		var found Entry
+		var hit bool
+		if needEntries {
+			entries = cloneEntries(item.entries)
+		} else {
+			found, hit = item.byName[lookupName]
 		}
+		prevTouch := item.lastTouch.Load()
+		needPromote := nowSec-prevTouch >= 10 && item.lastTouch.CompareAndSwap(prevTouch, nowSec)
+		cc.mu.RUnlock()
+		if needPromote {
+			cc.mu.Lock()
+			if cur, still := cc.dirs[cid]; still && cur == item && cur.lruElem != nil {
+				cc.dirLRU.MoveToFront(cur.lruElem)
+			}
+			cc.mu.Unlock()
+		}
+		cc.dirHits.Add(1)
+		return entries, found, hit, nil
 	}
 	cc.mu.RUnlock()
 
@@ -200,22 +211,36 @@ func (cc *CachedClient) loadDirItem(ctx context.Context, cid string) ([]Entry, m
 		if now.Before(item.freshUntil) {
 			cc.dirLRU.MoveToFront(item.lruElem)
 			item.lastTouch.Store(nowSec)
-			entries, byName := item.entries, item.byName
+			var entries []Entry
+			var found Entry
+			var hit bool
+			if needEntries {
+				entries = cloneEntries(item.entries)
+			} else {
+				found, hit = item.byName[lookupName]
+			}
 			cc.mu.Unlock()
 			cc.dirHits.Add(1)
-			return entries, byName, nil
+			return entries, found, hit, nil
 		}
 		if now.Before(item.staleUntil) {
 			cc.dirLRU.MoveToFront(item.lruElem)
 			item.lastTouch.Store(nowSec)
-			entries, byName := item.entries, item.byName
+			var entries []Entry
+			var found Entry
+			var hit bool
+			if needEntries {
+				entries = cloneEntries(item.entries)
+			} else {
+				found, hit = item.byName[lookupName]
+			}
 			if !item.refreshing {
 				item.refreshing = true
 				cc.scheduleRefreshLocked(cid, cGen, cc.dirVersionLocked(cid))
 			}
 			cc.mu.Unlock()
 			cc.dirHits.Add(1)
-			return entries, byName, nil
+			return entries, found, hit, nil
 		}
 		cc.removeDirItemLocked(item)
 	}
@@ -224,12 +249,16 @@ func (cc *CachedClient) loadDirItem(ctx context.Context, cid string) ([]Entry, m
 		cc.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, nil, ctx.Err()
+			return nil, Entry{}, false, ctx.Err()
 		case <-flight.done:
 			if flight.err != nil {
-				return nil, nil, flight.err
+				return nil, Entry{}, false, flight.err
 			}
-			return flight.entries, flight.byName, nil
+			if needEntries {
+				return cloneEntries(flight.entries), Entry{}, false, nil
+			}
+			e, exists := flight.byName[lookupName]
+			return nil, e, exists, nil
 		}
 	}
 
@@ -246,8 +275,9 @@ func (cc *CachedClient) loadDirItem(ctx context.Context, cid string) ([]Entry, m
 
 		entries, err := cc.client.ListDir(fetchCtx, cid)
 		var byName map[string]Entry
+		var pos map[string]int
 		if err == nil {
-			byName = buildByName(entries)
+			byName, pos = buildByName(entries)
 		}
 
 		cc.mu.Lock()
@@ -256,7 +286,10 @@ func (cc *CachedClient) loadDirItem(ctx context.Context, cid string) ([]Entry, m
 		flight.byName = byName
 		flight.err = err
 		if err == nil && cc.client.CookieGen() == cGen && cc.dirVersionLocked(cid) == dGen {
-			cc.putDirItemLocked(cid, entries, byName, cGen, dGen)
+			// 存入缓存项独立拷贝，与只读 flight 快照解耦，允许 UpsertDirEntry 在锁内 O(1) 原地更新。
+			cachedEntries := cloneEntries(entries)
+			cachedByName := cloneByName(byName)
+			cc.putDirItemLocked(cid, cachedEntries, cachedByName, pos, cGen, dGen)
 		}
 		close(flight.done)
 		cc.mu.Unlock()
@@ -264,16 +297,20 @@ func (cc *CachedClient) loadDirItem(ctx context.Context, cid string) ([]Entry, m
 
 	select {
 	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+		return nil, Entry{}, false, ctx.Err()
 	case <-flight.done:
 		if flight.err != nil {
-			return nil, nil, flight.err
+			return nil, Entry{}, false, flight.err
 		}
-		return flight.entries, flight.byName, nil
+		if needEntries {
+			return cloneEntries(flight.entries), Entry{}, false, nil
+		}
+		e, exists := flight.byName[lookupName]
+		return nil, e, exists, nil
 	}
 }
 
-func (cc *CachedClient) putDirItemLocked(cid string, entries []Entry, byName map[string]Entry, cGen uint64, dGen dirVer) {
+func (cc *CachedClient) putDirItemLocked(cid string, entries []Entry, byName map[string]Entry, indexByNm map[string]int, cGen uint64, dGen dirVer) {
 	if old, ok := cc.dirs[cid]; ok {
 		cc.removeDirItemLocked(old)
 	}
@@ -282,6 +319,7 @@ func (cc *CachedClient) putDirItemLocked(cid string, entries []Entry, byName map
 		cid:        cid,
 		entries:    entries,
 		byName:     byName,
+		indexByNm:  indexByNm,
 		cookieGen:  cGen,
 		dirGen:     dGen,
 		freshUntil: now.Add(cc.dirTTL),
@@ -332,15 +370,18 @@ func (cc *CachedClient) refreshDirAsync(cid string, cGen uint64, dGen dirVer) {
 
 	entries, err := cc.client.ListDir(ctx, cid)
 	var byName map[string]Entry
+	var pos map[string]int
 	if err == nil {
-		byName = buildByName(entries)
+		byName, pos = buildByName(entries)
 	}
 
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	if err == nil {
 		if cc.client.CookieGen() == cGen && cc.dirVersionLocked(cid) == dGen {
-			cc.putDirItemLocked(cid, entries, byName, cGen, dGen)
+			cc.putDirItemLocked(cid, entries, byName, pos, cGen, dGen)
+		} else if item, ok := cc.dirs[cid]; ok {
+			item.refreshing = false
 		}
 	} else if item, ok := cc.dirs[cid]; ok {
 		item.refreshing = false
@@ -349,21 +390,17 @@ func (cc *CachedClient) refreshDirAsync(cid string, cGen uint64, dGen dirVer) {
 
 // ListDir 优先读取目录缓存；支持 singleflight 与 SWR 后台刷新。
 func (cc *CachedClient) ListDir(ctx context.Context, cid string) ([]Entry, error) {
-	entries, _, err := cc.loadDirItem(ctx, cid)
+	entries, _, _, err := cc.loadDirSnapshot(ctx, cid, true, "")
 	if err != nil {
 		return nil, err
 	}
-	return cloneEntries(entries), nil
+	return entries, nil
 }
 
-// LookupEntry 在目录 cid 中按名称 O(1) 查表，不拷贝整目录切片。
+// LookupEntry 在目录 cid 中按名称 O(1) 查表，不拷贝整目录切片或索引表。
 func (cc *CachedClient) LookupEntry(ctx context.Context, cid, name string) (Entry, bool, error) {
-	_, byName, err := cc.loadDirItem(ctx, cid)
-	if err != nil {
-		return Entry{}, false, err
-	}
-	e, ok := byName[name]
-	return e, ok, nil
+	_, e, ok, err := cc.loadDirSnapshot(ctx, cid, false, name)
+	return e, ok, err
 }
 
 // DownloadURL 优先读取直链缓存；支持 singleflight 去重、forceRefresh 强刷与登录态代际校验。
@@ -480,6 +517,51 @@ func (cc *CachedClient) InvalidateURL(pickCode string) {
 	delete(cc.urls, pickCode)
 }
 
+// UpsertDirEntry 在锁保护下 O(1) 原地写入或更新已缓存目录中的单条记录，
+// 避免批量上传成千上万文件时每传一个就 InvalidateDir 引发 O(N²) 全量翻页风暴。
+// 无论目录当前是否已缓存，都会递增局部代际以阻断已发出的旧在途拉取回写过期快照。
+func (cc *CachedClient) UpsertDirEntry(cid string, entry Entry) {
+	if cid == "" {
+		cid = "0"
+	}
+	if entry.Name == "" {
+		return
+	}
+	cGen := cc.client.CookieGen()
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	// 先递增局部代际，阻断尚在途中的旧 ListDir / singleflight 回写过期列表。
+	cc.dirGens[cid]++
+	item, ok := cc.dirs[cid]
+	if !ok || item.cookieGen != cGen {
+		return
+	}
+	if item.byName == nil {
+		item.byName = make(map[string]Entry)
+	}
+	if item.indexByNm == nil {
+		item.indexByNm = make(map[string]int, len(item.entries))
+		for i, e := range item.entries {
+			item.indexByNm[e.Name] = i
+		}
+	}
+	if idx, exists := item.indexByNm[entry.Name]; exists && idx >= 0 && idx < len(item.entries) {
+		item.entries[idx] = entry
+	} else {
+		item.indexByNm[entry.Name] = len(item.entries)
+		item.entries = append(item.entries, entry)
+	}
+	item.byName[entry.Name] = entry
+	item.dirGen = cc.dirVersionLocked(cid)
+	now := time.Now()
+	if now.Add(cc.dirTTL).After(item.freshUntil) {
+		item.freshUntil = now.Add(cc.dirTTL)
+	}
+	if now.Add(cc.staleTTL).After(item.staleUntil) {
+		item.staleUntil = now.Add(cc.staleTTL)
+	}
+}
+
 // InvalidateDir 在写操作后失效指定目录缓存并递增其代际，阻断在途旧快照回写。
 func (cc *CachedClient) InvalidateDir(cid string) {
 	if cid == "" {
@@ -559,9 +641,45 @@ func (cc *CachedClient) Mkdir(ctx context.Context, parentID, name string) (strin
 	return cid, err
 }
 
+// resolveRealEntryID 将秒传缓存占位 ID（"pc:<pickcode>"）按需解析为真实 115 fid；
+// 优先仅请求最新单页（1 次 API），未命中时回退全量列表，避免普通写操作与批量秒传冲突。
+func (cc *CachedClient) resolveRealEntryID(ctx context.Context, parentID, entryID string) (string, error) {
+	if !strings.HasPrefix(entryID, "pc:") {
+		return entryID, nil
+	}
+	pickCode := strings.TrimPrefix(entryID, "pc:")
+	if pickCode == "" {
+		return "", fmt.Errorf("无效的 115 文件占位标识: %s", entryID)
+	}
+	if parentID == "" {
+		parentID = "0"
+	}
+	if recent, err := cc.client.ListDirRecent(ctx, parentID, 50); err == nil {
+		for _, e := range recent {
+			if !e.IsDir && e.PickCode == pickCode && e.ID != "" {
+				return e.ID, nil
+			}
+		}
+	}
+	entries, err := cc.client.ListDir(ctx, parentID)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		if !e.IsDir && e.PickCode == pickCode && e.ID != "" {
+			return e.ID, nil
+		}
+	}
+	return "", fmt.Errorf("未找到文件 pickcode=%s 对应的 115 文件 ID", pickCode)
+}
+
 // Rename 重命名条目并精准失效父目录缓存（不再清空全局目录树）。
 func (cc *CachedClient) Rename(ctx context.Context, parentID, entryID, newName string) error {
-	if err := cc.client.Rename(ctx, entryID, newName); err != nil {
+	realID, err := cc.resolveRealEntryID(ctx, parentID, entryID)
+	if err != nil {
+		return err
+	}
+	if err := cc.client.Rename(ctx, realID, newName); err != nil {
 		return err
 	}
 	if parentID != "" {
@@ -574,7 +692,11 @@ func (cc *CachedClient) Rename(ctx context.Context, parentID, entryID, newName s
 
 // Move 移动条目并精准失效源父目录与目标父目录缓存。
 func (cc *CachedClient) Move(ctx context.Context, oldParentID, entryID, targetParentID string) error {
-	if err := cc.client.Move(ctx, entryID, targetParentID); err != nil {
+	realID, err := cc.resolveRealEntryID(ctx, oldParentID, entryID)
+	if err != nil {
+		return err
+	}
+	if err := cc.client.Move(ctx, realID, targetParentID); err != nil {
 		return err
 	}
 	if oldParentID != "" {
@@ -591,7 +713,11 @@ func (cc *CachedClient) Move(ctx context.Context, oldParentID, entryID, targetPa
 
 // Delete 将条目移入回收站并精准失效父目录及空间缓存。
 func (cc *CachedClient) Delete(ctx context.Context, parentID, entryID string) error {
-	if err := cc.client.Delete(ctx, parentID, entryID); err != nil {
+	realID, err := cc.resolveRealEntryID(ctx, parentID, entryID)
+	if err != nil {
+		return err
+	}
+	if err := cc.client.Delete(ctx, parentID, realID); err != nil {
 		return err
 	}
 	cc.InvalidateDir(parentID)
@@ -642,5 +768,13 @@ func (cc *CachedClient) DirHitStats() (hits, misses uint64) {
 func cloneEntries(in []Entry) []Entry {
 	out := make([]Entry, len(in))
 	copy(out, in)
+	return out
+}
+
+func cloneByName(in map[string]Entry) map[string]Entry {
+	out := make(map[string]Entry, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
 	return out
 }

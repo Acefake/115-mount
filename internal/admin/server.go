@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -185,7 +186,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"webhook_results":  s.d.Notifier.Results(),
 		"strm_tasks":       cfg.StrmTasks,
 		"strm_reports":     s.d.Strm.Reports(),
-		"uploads":          s.d.Uploads.List(),
+		"uploads":          s.d.Uploads.ListLimit(120),
+		"upload_stats":     s.d.Uploads.Stats(),
 		"upload_speed_bps": s.d.Uploads.TotalSpeedBPS(),
 		"staging":          stagingStats,
 		"update":           updStatus,
@@ -777,9 +779,22 @@ func (s *Server) handleMountModeByID(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.d.Mounter.Status())
 }
 
-func (s *Server) handleUploads(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleUploads(w http.ResponseWriter, r *http.Request) {
+	limit := 200
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil {
+			if v <= 0 {
+				limit = 0
+			} else if v > 1000 {
+				limit = 1000
+			} else {
+				limit = v
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tasks":            s.d.Uploads.List(),
+		"tasks":            s.d.Uploads.ListLimit(limit),
+		"stats":            s.d.Uploads.Stats(),
 		"upload_speed_bps": s.d.Uploads.TotalSpeedBPS(),
 	})
 }

@@ -152,7 +152,7 @@ func Default() Config {
 		MinReqGapMS:       120,
 		StagingDir:        DefaultStagingDir(),
 		StagingMaxGB:      50,
-		UploadConcurrency: 2,
+		UploadConcurrency: 4,
 		UploadPartMB:      16,
 		UploadDebounceMS:  2000,
 		UseInternalOSS:    false,

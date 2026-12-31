@@ -308,3 +308,56 @@ func TestAdmin_QRAppSwitchAndCookieExport(t *testing.T) {
 		t.Fatalf("unexpected export response: %+v", exp)
 	}
 }
+
+func TestHandleStatusAndUploads_BoundedViewWithStats(t *testing.T) {
+	srv, _, q := newTestAdmin(t)
+	h := srv.Handler()
+
+	// 入队 150 条任务（debounce 较大，保持 queued 状态），验证 /api/status 限制在 120 条且返回准确 upload_stats
+	q.Configure(time.Hour)
+	for i := 0; i < 150; i++ {
+		q.EnqueueStaged(vfs.StagedEntry{
+			ID:        "st-" + string(rune('a'+(i%26))) + "-" + time.Now().Format("150405") + "-" + string(rune('0'+(i/100))) + string(rune('0'+((i/10)%10))) + string(rune('0'+(i%10))),
+			ParentCID: "0",
+			Name:      "f.bin",
+			Size:      10,
+		}, true)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %d", rec.Code)
+	}
+	var stResp struct {
+		Uploads     []upload.Task     `json:"uploads"`
+		UploadStats upload.QueueStats `json:"upload_stats"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &stResp); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if len(stResp.Uploads) != 120 {
+		t.Fatalf("expected /api/status uploads capped at 120, got %d", len(stResp.Uploads))
+	}
+	if stResp.UploadStats.Total != 150 || stResp.UploadStats.Queued != 150 {
+		t.Fatalf("unexpected upload_stats: %+v", stResp.UploadStats)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/uploads?limit=15", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/uploads?limit=15 failed: %d", rec.Code)
+	}
+	var upResp struct {
+		Tasks []upload.Task     `json:"tasks"`
+		Stats upload.QueueStats `json:"stats"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &upResp); err != nil {
+		t.Fatalf("decode uploads: %v", err)
+	}
+	if len(upResp.Tasks) != 15 || upResp.Stats.Total != 150 {
+		t.Fatalf("unexpected /api/uploads response: len=%d stats=%+v", len(upResp.Tasks), upResp.Stats)
+	}
+}

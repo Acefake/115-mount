@@ -4,27 +4,167 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	hash115 "github.com/SheltonZhu/115driver/pkg/crypto"
 	"github.com/SheltonZhu/115driver/pkg/driver"
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 )
 
 const (
-	minOSSPartSize   int64 = 100 * 1024
-	maxOSSPartCount  int64 = 10000
-	defaultPartBytes int64 = 16 << 20
-	stsRefreshWindow       = 45 * time.Minute
+	minOSSPartSize      int64 = 100 * 1024
+	maxOSSPartCount     int64 = 10000
+	defaultPartBytes    int64 = 16 << 20
+	stsRefreshWindow          = 45 * time.Minute
+	endpointCacheTTL          = 30 * time.Minute
+	defaultOSSEndpoint        = "https://oss-cn-shenzhen.aliyuncs.com"
+	hashPreSize         int64 = 128 * 1024
+	digestBufSize             = 256 << 10
+	progressReportGap         = 250 * time.Millisecond
 )
+
+var digestBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, digestBufSize)
+		return &b
+	},
+}
+
+type digestResult115 struct {
+	Size    int64
+	PreID   string
+	QuickID string
+}
+
+// compute115Digest 单趟计算 115 秒传所需的 PreID（前 128KB SHA1）与 QuickID（全文件 SHA1），
+// 跳过未使用的 MD5 计算并复用 256KB 缓冲区，加速大文件哈希阶段。
+func compute115Digest(ctx context.Context, r io.Reader) (digestResult115, error) {
+	h := sha1.New()
+	bufPtr := digestBufPool.Get().(*[]byte)
+	defer digestBufPool.Put(bufPtr)
+	buf := *bufPtr
+
+	var res digestResult115
+	var preComputed bool
+	for {
+		if err := ctx.Err(); err != nil {
+			return digestResult115{}, err
+		}
+		chunk := buf
+		if !preComputed {
+			rem := hashPreSize - res.Size
+			if int64(len(chunk)) > rem {
+				chunk = chunk[:rem]
+			}
+		}
+		n, err := r.Read(chunk)
+		if n > 0 {
+			_, _ = h.Write(chunk[:n])
+			res.Size += int64(n)
+			if !preComputed && res.Size == hashPreSize {
+				res.PreID = strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
+				preComputed = true
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return digestResult115{}, err
+		}
+	}
+	res.QuickID = strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
+	if !preComputed {
+		res.PreID = res.QuickID
+	}
+	return res, nil
+}
+
+func newOSSHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return &http.Client{
+		Timeout: 0,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           dialer.DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   32,
+			IdleConnTimeout:       90 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+			WriteBufferSize:       256 << 10,
+			ReadBufferSize:        64 << 10,
+		},
+	}
+}
+
+// ossProgressListener 将阿里云 OSS SDK 原生分片/单文件传输进度按 250ms 节流回报给上层。
+// 相比自定义包装 io.Reader，直接使用 SDK 原生 ProgressListener 可完整保留 *io.LimitedReader / *bytes.Reader 的
+// 精确 Content-Length 检测，避免触发 Transfer-Encoding: chunked 被 OSS 拒绝。
+type ossProgressListener struct {
+	baseOffset int64
+	startedAt  time.Time
+	lastEmitNs atomic.Int64
+	report     func(stage string, uploaded, speed int64)
+}
+
+func newOSSProgressListener(baseOffset int64, startedAt time.Time, report func(stage string, uploaded, speed int64)) *ossProgressListener {
+	l := &ossProgressListener{
+		baseOffset: baseOffset,
+		startedAt:  startedAt,
+		report:     report,
+	}
+	l.lastEmitNs.Store(time.Now().UnixNano())
+	return l
+}
+
+func (l *ossProgressListener) ProgressChanged(event *oss.ProgressEvent) {
+	if event == nil || l.report == nil || event.EventType != oss.TransferDataEvent {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	prev := l.lastEmitNs.Load()
+	if nowNs-prev < int64(progressReportGap) || !l.lastEmitNs.CompareAndSwap(prev, nowNs) {
+		return
+	}
+	totalUp := l.baseOffset + event.ConsumedBytes
+	elapsed := time.Since(l.startedAt).Seconds()
+	var speed int64
+	if elapsed > 0 {
+		speed = int64(float64(totalUp) / elapsed)
+	}
+	l.report("uploading", totalUp, speed)
+}
+
+func formatOSSEndpoint(raw string, useInternal bool) string {
+	ep := strings.TrimSpace(raw)
+	if ep == "" {
+		ep = defaultOSSEndpoint
+	}
+	if !strings.HasPrefix(ep, "http://") && !strings.HasPrefix(ep, "https://") {
+		ep = "https://" + ep
+	}
+	if useInternal && !strings.Contains(ep, "-internal.aliyuncs.com") {
+		if idx := strings.Index(ep, ".aliyuncs.com"); idx > 0 {
+			ep = ep[:idx] + "-internal" + ep[idx:]
+		}
+	}
+	return ep
+}
 
 // UploadProgress 描述上传各阶段的实时进度与速率。
 type UploadProgress struct {
@@ -104,13 +244,25 @@ type DriverUploader struct {
 	useInternalOSS bool
 	cookieSnapshot string
 	drv            *driver.Pan115Client
+
+	ossHTTPClient *http.Client
+
+	endpointMu        sync.Mutex
+	cachedEndpoint    string
+	endpointFetchedAt time.Time
+
 	tokenMu        sync.Mutex
 	cachedToken    *driver.UploadOSSTokenResp
 	tokenFetchedAt time.Time
 
+	bucketMu        sync.Mutex
+	cachedBucketKey string
+	cachedBucket    ossBucket
+
 	// 测试钩子（仅单元测试替换，避免触发真实外网请求）
-	newBucketFn func(endpoint string, token *driver.UploadOSSTokenResp, bucketName string) (ossBucket, error)
-	getTokenFn  func(drv *driver.Pan115Client) (*driver.UploadOSSTokenResp, error)
+	newBucketFn   func(endpoint string, token *driver.UploadOSSTokenResp, bucketName string) (ossBucket, error)
+	getTokenFn    func(drv *driver.Pan115Client) (*driver.UploadOSSTokenResp, error)
+	getEndpointFn func(drv *driver.Pan115Client) (string, error)
 }
 
 // ossBucket 抽象 OSS Bucket 操作，便于单元测试覆盖分片、重试、Token 刷新与取消中止。
@@ -132,16 +284,23 @@ func NewDriverUploader(api *CachedClient, cfg DriverUploaderConfig) *DriverUploa
 		api:            api,
 		partSizeBytes:  int64(partMB) << 20,
 		useInternalOSS: cfg.UseInternalOSS,
-		newBucketFn:    defaultNewBucket,
+		ossHTTPClient:  newOSSHTTPClient(),
 		getTokenFn:     func(drv *driver.Pan115Client) (*driver.UploadOSSTokenResp, error) { return drv.GetOSSToken() },
+		getEndpointFn: func(drv *driver.Pan115Client) (string, error) {
+			var resp driver.UploadEndpointResp
+			if err := drv.GetUploadEndpoint(&resp); err != nil {
+				return "", err
+			}
+			return resp.Endpoint, nil
+		},
 	}
+	u.newBucketFn = u.defaultNewBucket
 	return u
 }
 
 // Configure 热更新分片大小与阿里云内网上传开关。
 func (u *DriverUploader) Configure(partSizeMB int, useInternalOSS bool) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	if partSizeMB >= 1 {
 		u.partSizeBytes = int64(partSizeMB) << 20
 	}
@@ -149,6 +308,12 @@ func (u *DriverUploader) Configure(partSizeMB int, useInternalOSS bool) {
 	if u.drv != nil {
 		u.drv.UseInternalUpload = useInternalOSS
 	}
+	u.mu.Unlock()
+
+	u.bucketMu.Lock()
+	u.cachedBucketKey = ""
+	u.cachedBucket = nil
+	u.bucketMu.Unlock()
 }
 
 func (u *DriverUploader) cookie() string {
@@ -226,6 +391,11 @@ func (u *DriverUploader) driverClient() (*driver.Pan115Client, error) {
 	u.cachedToken = nil
 	u.tokenFetchedAt = time.Time{}
 	u.tokenMu.Unlock()
+
+	u.bucketMu.Lock()
+	u.cachedBucketKey = ""
+	u.cachedBucket = nil
+	u.bucketMu.Unlock()
 	return c, nil
 }
 
@@ -250,12 +420,61 @@ func (u *DriverUploader) getOSSToken(drv *driver.Pan115Client, forceRefresh bool
 	return tok, nil
 }
 
-func defaultNewBucket(endpoint string, token *driver.UploadOSSTokenResp, bucketName string) (ossBucket, error) {
+func (u *DriverUploader) resolveOSSEndpoint(drv *driver.Pan115Client, useInternal bool) string {
+	u.endpointMu.Lock()
+	cached := u.cachedEndpoint
+	fresh := cached != "" && time.Since(u.endpointFetchedAt) < endpointCacheTTL
+	u.endpointMu.Unlock()
+	if fresh {
+		return formatOSSEndpoint(cached, useInternal)
+	}
+
+	ep := ""
+	if u.getEndpointFn != nil {
+		if fetched, err := u.getEndpointFn(drv); err == nil && strings.TrimSpace(fetched) != "" {
+			ep = strings.TrimSpace(fetched)
+		}
+	}
+	if ep == "" {
+		ep = defaultOSSEndpoint
+	}
+	u.endpointMu.Lock()
+	u.cachedEndpoint = ep
+	u.endpointFetchedAt = time.Now()
+	u.endpointMu.Unlock()
+	return formatOSSEndpoint(ep, useInternal)
+}
+
+func (u *DriverUploader) getBucket(endpoint string, token *driver.UploadOSSTokenResp, bucketName string) (ossBucket, error) {
+	key := endpoint + "\x00" + bucketName + "\x00" + token.AccessKeyID + "\x00" + token.SecurityToken
+	u.bucketMu.Lock()
+	if u.cachedBucket != nil && u.cachedBucketKey == key {
+		b := u.cachedBucket
+		u.bucketMu.Unlock()
+		return b, nil
+	}
+	u.bucketMu.Unlock()
+
+	b, err := u.newBucketFn(endpoint, token, bucketName)
+	if err != nil {
+		return nil, err
+	}
+	u.bucketMu.Lock()
+	u.cachedBucketKey = key
+	u.cachedBucket = b
+	u.bucketMu.Unlock()
+	return b, nil
+}
+
+func (u *DriverUploader) defaultNewBucket(endpoint string, token *driver.UploadOSSTokenResp, bucketName string) (ossBucket, error) {
+	// 复用共享 HTTP Keep-Alive 连接池，并关闭 EnableMD5 避免 SDK 额外的内存拷贝与 >16MB 临时文件落盘；
+	// 仍保留 EnableCRC(true) + 115 服务端 SHA1 回调校验确保传输完整性。
 	client, err := oss.New(
 		endpoint,
 		token.AccessKeyID,
 		token.AccessKeySecret,
-		oss.EnableMD5(true),
+		oss.HTTPClient(u.ossHTTPClient),
+		oss.EnableMD5(false),
 		oss.EnableCRC(true),
 	)
 	if err != nil {
@@ -330,6 +549,12 @@ func (u *DriverUploader) UploadFile(ctx context.Context, parentCID, fileName, lo
 	if err != nil {
 		return UploadResult{}, fmt.Errorf("检查远端同名文件失败: %w", err)
 	}
+	// 若上次为非同名替换秒传，目录缓存中可能只记录了占位 ID（"pc:..."），
+	// 下次同名覆写时必须先解析真实 FileID 才能安全 Delete 旧文件；若远端已不存在则无需替换。
+	if strings.HasPrefix(existingID, "pc:") {
+		realID, _ := u.resolveUploadedMeta(ctx, parentCID, fileName, strings.TrimPrefix(existingID, "pc:"))
+		existingID = realID
+	}
 	uploadName := fileName
 	useTempSwap := existingID != ""
 	if useTempSwap {
@@ -348,8 +573,8 @@ func (u *DriverUploader) UploadFile(ctx context.Context, parentCID, fileName, lo
 	defer f.Close()
 
 	report("hashing", 0, 0)
-	digest := &hash115.DigestResult{}
-	if err := hash115.Digest(f, digest); err != nil {
+	digest, err := compute115Digest(ctx, f)
+	if err != nil {
 		return UploadResult{}, fmt.Errorf("计算 115 摘要失败: %w", err)
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -380,7 +605,10 @@ func (u *DriverUploader) UploadFile(ctx context.Context, parentCID, fileName, lo
 			SHA1:     digest.QuickID,
 			RapidHit: true,
 		}
-		res.FileID, res.PickCode = u.resolveUploadedMeta(ctx, parentCID, uploadName, res.PickCode)
+		// 仅在需要 FileID 执行同名无损替换或未拿到 PickCode 时才查单页最近列表，避免 8,000 文件秒传触发 8,000 次全量 ListDir。
+		if useTempSwap || res.PickCode == "" {
+			res.FileID, res.PickCode = u.resolveUploadedMeta(ctx, parentCID, uploadName, res.PickCode)
+		}
 		report("completing", fileSize, 0)
 	} else {
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -390,7 +618,7 @@ func (u *DriverUploader) UploadFile(ctx context.Context, parentCID, fileName, lo
 		partSize := u.partSizeBytes
 		useInternal := u.useInternalOSS
 		u.mu.Unlock()
-		endpoint := drv.GetOSSEndpoint(useInternal)
+		endpoint := u.resolveOSSEndpoint(drv, useInternal)
 
 		var callbackBody []byte
 		if digest.Size <= partSize {
@@ -410,7 +638,7 @@ func (u *DriverUploader) UploadFile(ctx context.Context, parentCID, fileName, lo
 			res.PickCode = parsed.Data.PickCode
 		}
 		res.SHA1 = digest.QuickID
-		if res.FileID == "" || res.PickCode == "" {
+		if (useTempSwap && res.FileID == "") || res.PickCode == "" {
 			fid, pc := u.resolveUploadedMeta(ctx, parentCID, uploadName, res.PickCode)
 			if res.FileID == "" {
 				res.FileID = fid
@@ -449,7 +677,23 @@ func (u *DriverUploader) UploadFile(ctx context.Context, parentCID, fileName, lo
 		}
 	}
 
-	u.api.InvalidateDir(parentCID)
+	// 原地增量更新目录缓存，避免万级目录上传时每传完一个文件就清空缓存引发 O(N²) 全量 ListDir 风暴。
+	if res.FileID != "" || res.PickCode != "" {
+		entryID := res.FileID
+		if entryID == "" {
+			entryID = "pc:" + res.PickCode
+		}
+		u.api.UpsertDirEntry(parentCID, Entry{
+			ID:       entryID,
+			Name:     fileName,
+			Size:     fileSize,
+			IsDir:    false,
+			PickCode: res.PickCode,
+			ModTime:  time.Now(),
+		})
+	} else {
+		u.api.InvalidateDir(parentCID)
+	}
 	return res, nil
 }
 
@@ -466,6 +710,17 @@ func (u *DriverUploader) findExistingRemoteFile(ctx context.Context, parentCID, 
 
 func (u *DriverUploader) resolveUploadedMeta(ctx context.Context, parentCID, fileName, fallbackPick string) (fileID, pickCode string) {
 	pickCode = fallbackPick
+	// 优先仅拉取按修改时间倒序的第 1 页（1 次 API 请求），避免万级大目录全量翻页。
+	if recent, err := u.api.Raw().ListDirRecent(ctx, parentCID, 50); err == nil {
+		for _, e := range recent {
+			if !e.IsDir && e.Name == fileName {
+				if e.PickCode != "" {
+					pickCode = e.PickCode
+				}
+				return e.ID, pickCode
+			}
+		}
+	}
 	entries, err := u.api.Raw().ListDir(ctx, parentCID)
 	if err != nil {
 		return "", pickCode
@@ -498,7 +753,7 @@ func (u *DriverUploader) uploadSingleOSS(
 		if err != nil {
 			return nil, err
 		}
-		bucket, err := u.newBucketFn(endpoint, tok, params.Bucket)
+		bucket, err := u.getBucket(endpoint, tok, params.Bucket)
 		if err != nil {
 			return nil, err
 		}
@@ -508,8 +763,17 @@ func (u *DriverUploader) uploadSingleOSS(
 		start := time.Now()
 		report("uploading", 0, 0)
 		var bodyBytes []byte
-		opts := append(driver.OssOption(params, tok), oss.CallbackResult(&bodyBytes), oss.WithContext(ctx))
-		err = bucket.PutObject(params.Object, f, opts...)
+		opts := append(
+			driver.OssOption(params, tok),
+			oss.CallbackResult(&bodyBytes),
+			oss.Progress(newOSSProgressListener(0, start, report)),
+			oss.WithContext(ctx),
+		)
+		var body io.Reader
+		if fileSize > 0 {
+			body = io.LimitReader(f, fileSize)
+		}
+		err = bucket.PutObject(params.Object, body, opts...)
 		if err == nil {
 			elapsed := time.Since(start).Seconds()
 			var speed int64
@@ -556,7 +820,7 @@ func (u *DriverUploader) uploadMultipartOSS(
 	if err != nil {
 		return nil, err
 	}
-	bucket, err := u.newBucketFn(endpoint, tok, params.Bucket)
+	bucket, err := u.getBucket(endpoint, tok, params.Bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -653,7 +917,7 @@ func (u *DriverUploader) uploadMultipartOSS(
 					}
 					continue
 				}
-				newBucket, bErr := u.newBucketFn(endpoint, newTok, params.Bucket)
+				newBucket, bErr := u.getBucket(endpoint, newTok, params.Bucket)
 				if bErr != nil {
 					partErr = fmt.Errorf("重建 OSS 客户端失败: %w", bErr)
 					if err := sleepWithCtx(ctx, time.Duration(retry+1)*300*time.Millisecond); err != nil {
@@ -667,12 +931,17 @@ func (u *DriverUploader) uploadMultipartOSS(
 				needTokenRefresh = false
 			}
 
+			partOpts := append(
+				driver.OssOption(params, tok),
+				oss.Progress(newOSSProgressListener(uploaded, startedAt, report)),
+				oss.WithContext(ctx),
+			)
 			part, partErr = bucket.UploadPart(
 				imur,
 				bytes.NewReader(item.data),
 				int64(len(item.data)),
 				item.chunk.Number,
-				append(driver.OssOption(params, tok), oss.WithContext(ctx))...,
+				partOpts...,
 			)
 			if partErr == nil {
 				break
@@ -721,7 +990,7 @@ func (u *DriverUploader) uploadMultipartOSS(
 				}
 				continue
 			}
-			newBucket, bErr := u.newBucketFn(endpoint, newTok, params.Bucket)
+			newBucket, bErr := u.getBucket(endpoint, newTok, params.Bucket)
 			if bErr != nil {
 				completeErr = fmt.Errorf("合并前重建 OSS 客户端失败: %w", bErr)
 				if err := sleepWithCtx(ctx, time.Duration(attempt+1)*400*time.Millisecond); err != nil {

@@ -1041,7 +1041,14 @@ func (f *fuseFS) Truncate(p string, size int64, fh uint64) int {
 	return 0
 }
 
-func (f *fuseFS) Flush(_ string, fh uint64) int {
+func (f *fuseFS) Flush(_ string, _ uint64) int {
+	// Flush 在每次 close() 都会被调用；不要在这里强行 fsync 本地暂存文件，
+	// 否则 macOS Finder 批量复制上千小文件时会触发数千次 APFS 同步刷盘导致卡死。
+	// 显式落盘由 Fsync 负责，数据关闭后立即可被同机上传器读取。
+	return 0
+}
+
+func (f *fuseFS) Fsync(_ string, _ bool, fh uint64) int {
 	h, ok := f.getHandle(fh)
 	if !ok {
 		return 0
@@ -1054,10 +1061,6 @@ func (f *fuseFS) Flush(_ string, fh uint64) int {
 		_ = fp.Sync()
 	}
 	return 0
-}
-
-func (f *fuseFS) Fsync(_ string, _ bool, fh uint64) int {
-	return f.Flush("", fh)
 }
 
 func (f *fuseFS) Utimens(p string, tmsp []fuse.Timespec) int {

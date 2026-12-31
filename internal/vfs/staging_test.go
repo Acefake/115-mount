@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -60,12 +61,14 @@ func TestStagingStore_LifecycleAndRecovery(t *testing.T) {
 		t.Fatalf("expected dirty + needUpload=true, got state=%s need=%v", closed.State, needUpload)
 	}
 
-	// 模拟上传开始后进程重启
+	// 模拟上传开始后进程重启（优雅退出会刷盘 manifest）
 	if !st.MarkUploading(closed.ID, closed.Generation, "task-1") {
 		t.Fatalf("MarkUploading failed")
 	}
+	st.Close()
 
 	st2 := NewStagingStore(dir, 1024*1024)
+	defer st2.Close()
 	dirty := st2.ListDirty()
 	if len(dirty) != 1 || dirty[0].Name != "clip.mp4" || dirty[0].State != StagedDirty {
 		t.Fatalf("expected dirty entry recovered on restart, got %+v", dirty)
@@ -348,5 +351,83 @@ func TestStagingStore_CoWProtectsUploadingSnapshotAndReaderReleasePath(t *testin
 	gotNew, err := os.ReadFile(e2.LocalPath)
 	if err != nil || string(gotNew) != "version-2-overwritten" {
 		t.Fatalf("new version file unexpectedly damaged or removed: got=%q err=%v", string(gotNew), err)
+	}
+}
+
+func TestStagingStore_Scale8000EntriesAndStatsConsistency(t *testing.T) {
+	dir := t.TempDir()
+	st := NewStagingStore(dir, 1<<30)
+
+	const total = 8000
+	const dirs = 80
+	ids := make([]string, total)
+	gens := make([]uint64, total)
+
+	start := time.Now()
+	for i := 0; i < total; i++ {
+		parent := fmt.Sprintf("dir-%d", i%dirs)
+		name := fmt.Sprintf("file-%05d.bin", i)
+		e, err := st.CreateOrReplace(parent, name, "", true)
+		if err != nil {
+			t.Fatalf("CreateOrReplace #%d failed: %v", i, err)
+		}
+		e, _ = st.RecordWrite(e.ID, 1024)
+		// 不逐一写磁盘内容，直接以 RecordWrite + CloseWriter 验证元数据与增量统计性能；
+		// 仅保留 0 字节文件（CloseWriter 会 os.Stat 同步为 0），额外用 RecordTruncate 测试 1 个非零条目。
+		e, _ = st.CloseWriter(e.ID)
+		ids[i] = e.ID
+		gens[i] = e.Generation
+	}
+	if _, err := st.RecordTruncate(ids[0], 4096); err != nil {
+		t.Fatalf("RecordTruncate failed: %v", err)
+	}
+	st.MarkUploading(ids[1], gens[1], "t-1")
+	st.MarkClean(ids[1], gens[1], "r-1", "pc-1")
+	st.MarkError(ids[2], gens[2], "net err")
+
+	// O(目录条目数) ListDir 与 O(1) Stats 压力断言（若退化为 O(N^2) 耗时将飙升）
+	queryStart := time.Now()
+	for d := 0; d < dirs; d++ {
+		subList := st.ListDir(fmt.Sprintf("dir-%d", d))
+		if len(subList) != total/dirs {
+			t.Fatalf("expected %d entries in dir-%d, got %d", total/dirs, d, len(subList))
+		}
+	}
+	var gotStats StagingStats
+	for i := 0; i < 1000; i++ {
+		gotStats = st.Stats()
+	}
+	if queryElapsed := time.Since(queryStart); queryElapsed > 2*time.Second {
+		t.Fatalf("ListDir/Stats O(1)/O(dir) queries took too long: %v", queryElapsed)
+	}
+	if gotStats.Entries != total {
+		t.Fatalf("expected %d entries, got %+v", total, gotStats)
+	}
+	if gotStats.CleanCount != 1 || gotStats.ErrorCount != 1 || gotStats.DirtyCount != total-2 {
+		t.Fatalf("incremental stats mismatch: %+v", gotStats)
+	}
+	if gotStats.UsedBytes != 4096 {
+		t.Fatalf("expected UsedBytes=4096, got %d", gotStats.UsedBytes)
+	}
+
+	// RemoveByParentCID 精确扣减并清理
+	removed := st.RemoveByParentCID("dir-1")
+	if len(removed) != total/dirs {
+		t.Fatalf("expected %d removed from dir-1, got %d", total/dirs, len(removed))
+	}
+	afterStats := st.Stats()
+	if afterStats.Entries != total-total/dirs {
+		t.Fatalf("expected %d entries after dir-1 removal, got %+v", total-total/dirs, afterStats)
+	}
+	if elapsed := time.Since(start); elapsed > 60*time.Second {
+		t.Fatalf("8000 staging entries took too long: %v", elapsed)
+	}
+
+	// Close 持久化紧凑 manifest，重新加载应恢复剩余条目
+	st.Close()
+	st2 := NewStagingStore(dir, 1<<30)
+	defer st2.Close()
+	if s2 := st2.Stats(); s2.Entries != afterStats.Entries || s2.UsedBytes != 4096 {
+		t.Fatalf("recovered stats mismatch: got %+v want entries=%d bytes=4096", s2, afterStats.Entries)
 	}
 }
