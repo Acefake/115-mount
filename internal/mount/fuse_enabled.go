@@ -378,6 +378,8 @@ func (c *cgofuseActive) Unmount() error {
 type openHandle struct {
 	mu           sync.Mutex
 	isWrite      bool
+	isProbeSink  bool // OS 虚拟元数据文件（._* / .DS_Store 等）的内存黑洞句柄：返回成功但绝不落盘或上传
+	probePath    string
 	appendMode   bool
 	stagedID     string
 	localPath    string
@@ -392,6 +394,18 @@ type openHandle struct {
 	dirty        bool
 }
 
+type probeMeta struct {
+	size      int64
+	modTime   time.Time
+	expiresAt time.Time
+	openRefs  int
+}
+
+const (
+	probeMetaTTL        = 10 * time.Second
+	probeMetaMaxEntries = 512
+)
+
 type fuseMatLock struct {
 	mu   sync.Mutex
 	refs int
@@ -399,25 +413,27 @@ type fuseMatLock struct {
 
 type fuseFS struct {
 	fuse.FileSystemBase
-	vfs      *vfs.FS
-	uploads  *upload.Queue
-	mu       sync.Mutex
-	nextFH   uint64
-	handles  map[uint64]*openHandle
-	matLocks map[string]*fuseMatLock
-	uid      uint32
-	gid      uint32
+	vfs        *vfs.FS
+	uploads    *upload.Queue
+	mu         sync.Mutex
+	nextFH     uint64
+	handles    map[uint64]*openHandle
+	probeFiles map[string]*probeMeta // 仅记录刚被 Create/打开的 OS 虚拟元数据路径，供 FUSE-T 按路径 Getattr/二次 Open 兼容
+	matLocks   map[string]*fuseMatLock
+	uid        uint32
+	gid        uint32
 }
 
 func newFuseFS(v *vfs.FS, uploads *upload.Queue) *fuseFS {
 	return &fuseFS{
-		vfs:      v,
-		uploads:  uploads,
-		nextFH:   1,
-		handles:  make(map[uint64]*openHandle),
-		matLocks: make(map[string]*fuseMatLock),
-		uid:      uint32(os.Getuid()),
-		gid:      uint32(os.Getgid()),
+		vfs:        v,
+		uploads:    uploads,
+		nextFH:     1,
+		handles:    make(map[uint64]*openHandle),
+		probeFiles: make(map[string]*probeMeta),
+		matLocks:   make(map[string]*fuseMatLock),
+		uid:        uint32(os.Getuid()),
+		gid:        uint32(os.Getgid()),
 	}
 }
 
@@ -497,6 +513,7 @@ func (f *fuseFS) Destroy() {
 		remaining = append(remaining, h)
 	}
 	clear(f.handles)
+	clear(f.probeFiles)
 	f.mu.Unlock()
 
 	st := f.staging()
@@ -532,6 +549,119 @@ func (f *fuseFS) allocHandle(h *openHandle) uint64 {
 	f.nextFH++
 	f.handles[fh] = h
 	return fh
+}
+
+func (f *fuseFS) sweepExpiredProbesLocked(now time.Time) {
+	for k, m := range f.probeFiles {
+		if m.openRefs <= 0 && !now.Before(m.expiresAt) {
+			delete(f.probeFiles, k)
+		}
+	}
+	if len(f.probeFiles) > probeMetaMaxEntries {
+		for k, m := range f.probeFiles {
+			if m.openRefs <= 0 {
+				delete(f.probeFiles, k)
+				if len(f.probeFiles) <= probeMetaMaxEntries/2 {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (f *fuseFS) newProbeHandle(p string, isWrite, appendMode, trunc bool) uint64 {
+	now := time.Now()
+	clean := vfs.CleanPath(p)
+	name := path.Base(clean)
+
+	f.mu.Lock()
+	if len(f.probeFiles) >= probeMetaMaxEntries {
+		f.sweepExpiredProbesLocked(now)
+	}
+	meta, exists := f.probeFiles[clean]
+	if !exists || (meta.openRefs <= 0 && !now.Before(meta.expiresAt)) {
+		meta = &probeMeta{modTime: now}
+		f.probeFiles[clean] = meta
+	}
+	if trunc {
+		meta.size = 0
+		meta.modTime = now
+	}
+	meta.openRefs++
+	meta.expiresAt = now.Add(probeMetaTTL)
+	initSize := meta.size
+	initMod := meta.modTime
+	fh := f.nextFH
+	f.nextFH++
+	f.handles[fh] = &openHandle{
+		isWrite:     isWrite,
+		isProbeSink: true,
+		probePath:   clean,
+		appendMode:  appendMode,
+		entry: provider.Entry{
+			ID:      "probe:" + clean,
+			Name:    name,
+			Size:    initSize,
+			ModTime: initMod,
+		},
+		fileName: name,
+		size:     initSize,
+		modTime:  initMod,
+	}
+	f.mu.Unlock()
+	return fh
+}
+
+func (f *fuseFS) lookupProbeMeta(p string) (provider.Entry, bool) {
+	clean := vfs.CleanPath(p)
+	now := time.Now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	meta, ok := f.probeFiles[clean]
+	if !ok {
+		return provider.Entry{}, false
+	}
+	if meta.openRefs <= 0 && !now.Before(meta.expiresAt) {
+		delete(f.probeFiles, clean)
+		return provider.Entry{}, false
+	}
+	return provider.Entry{
+		ID:      "probe:" + clean,
+		Name:    path.Base(clean),
+		Size:    meta.size,
+		ModTime: meta.modTime,
+	}, true
+}
+
+func (f *fuseFS) updateProbeMeta(clean string, size int64, modTime time.Time) {
+	if clean == "" {
+		return
+	}
+	f.mu.Lock()
+	if meta, ok := f.probeFiles[clean]; ok {
+		if size >= 0 {
+			meta.size = size
+		}
+		if !modTime.IsZero() {
+			meta.modTime = modTime
+		}
+		meta.expiresAt = time.Now().Add(probeMetaTTL)
+	}
+	f.mu.Unlock()
+}
+
+func (f *fuseFS) releaseProbeHandle(clean string) {
+	if clean == "" {
+		return
+	}
+	f.mu.Lock()
+	if meta, ok := f.probeFiles[clean]; ok {
+		if meta.openRefs > 0 {
+			meta.openRefs--
+		}
+		meta.expiresAt = time.Now().Add(probeMetaTTL)
+	}
+	f.mu.Unlock()
 }
 
 func (f *fuseFS) getHandle(fh uint64) (*openHandle, bool) {
@@ -660,6 +790,10 @@ func (f *fuseFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 		return 0
 	}
 	if vfs.IsOSProbePath(p) {
+		if entry, ok := f.lookupProbeMeta(p); ok {
+			f.fillStat(stat, entry)
+			return 0
+		}
 		return -fuse.ENOENT
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -676,11 +810,27 @@ func (f *fuseFS) Getattr(p string, stat *fuse.Stat_t, fh uint64) int {
 }
 
 func (f *fuseFS) Open(p string, flags int) (int, uint64) {
-	if vfs.IsOSProbePath(p) {
-		return -fuse.ENOENT, ^uint64(0)
-	}
 	wantWrite := flags&(fuse.O_WRONLY|fuse.O_RDWR|fuse.O_CREAT|fuse.O_TRUNC|fuse.O_APPEND) != 0
 	appendMode := flags&fuse.O_APPEND != 0
+	if vfs.IsOSProbePath(p) {
+		trunc := flags&fuse.O_TRUNC != 0
+		if wantWrite && flags&fuse.O_CREAT != 0 {
+			if f.vfs.ReadOnly() || f.uploads == nil {
+				return -fuse.EROFS, ^uint64(0)
+			}
+			return 0, f.newProbeHandle(p, true, appendMode, trunc)
+		}
+		if _, alive := f.lookupProbeMeta(p); alive {
+			if wantWrite {
+				if f.vfs.ReadOnly() || f.uploads == nil {
+					return -fuse.EROFS, ^uint64(0)
+				}
+				return 0, f.newProbeHandle(p, true, appendMode, trunc)
+			}
+			return 0, f.newProbeHandle(p, false, false, false)
+		}
+		return -fuse.ENOENT, ^uint64(0)
+	}
 	if wantWrite {
 		if f.vfs.ReadOnly() {
 			return -fuse.EROFS, ^uint64(0)
@@ -803,6 +953,11 @@ func (f *fuseFS) Create(p string, flags int, _ uint32) (int, uint64) {
 	if f.vfs.ReadOnly() || f.uploads == nil {
 		return -fuse.EROFS, ^uint64(0)
 	}
+	if vfs.IsOSProbePath(p) {
+		// macOS Finder 经 FUSE-T 拷贝文件时会伴生创建 ._* / .DS_Store；
+		// 返回内存虚拟成功句柄避免 Finder 报 -36 错误，同时彻底杜绝落盘与污染上传队列。
+		return 0, f.newProbeHandle(p, true, flags&fuse.O_APPEND != 0, true)
+	}
 	st := f.staging()
 	if st == nil {
 		return -fuse.EIO, ^uint64(0)
@@ -860,6 +1015,27 @@ func (f *fuseFS) Write(_ string, buff []byte, ofst int64, fh uint64) int {
 	if !ok || !h.isWrite {
 		return -fuse.EBADF
 	}
+	if h.isProbeSink {
+		now := time.Now()
+		h.mu.Lock()
+		writeOff := ofst
+		if h.appendMode {
+			writeOff = h.size
+		}
+		if writeOff < 0 {
+			h.mu.Unlock()
+			return -fuse.EINVAL
+		}
+		if end := writeOff + int64(len(buff)); end > h.size {
+			h.size = end
+		}
+		h.modTime = now
+		newSize := h.size
+		probePath := h.probePath
+		h.mu.Unlock()
+		f.updateProbeMeta(probePath, newSize, now)
+		return len(buff)
+	}
 	if err := f.ensureMaterialized(h); err != nil {
 		return -fuse.EIO
 	}
@@ -896,6 +1072,16 @@ func (f *fuseFS) Truncate(p string, size int64, fh uint64) int {
 		return -fuse.EINVAL
 	}
 	if h, ok := f.getHandle(fh); ok && h.isWrite {
+		if h.isProbeSink {
+			now := time.Now()
+			h.mu.Lock()
+			h.size = size
+			h.modTime = now
+			probePath := h.probePath
+			h.mu.Unlock()
+			f.updateProbeMeta(probePath, size, now)
+			return 0
+		}
 		st := f.staging()
 		if size > 0 {
 			if err := f.ensureMaterialized(h); err != nil {
@@ -960,6 +1146,10 @@ func (f *fuseFS) Truncate(p string, size int64, fh uint64) int {
 		return 0
 	}
 
+	if vfs.IsOSProbePath(p) {
+		f.updateProbeMeta(vfs.CleanPath(p), size, time.Now())
+		return 0
+	}
 	st := f.staging()
 	if st == nil {
 		return -fuse.EIO
@@ -1067,6 +1257,12 @@ func (f *fuseFS) Utimens(p string, tmsp []fuse.Timespec) int {
 	if f.vfs.ReadOnly() {
 		return -fuse.EROFS
 	}
+	if vfs.IsOSProbePath(p) {
+		if len(tmsp) >= 2 && tmsp[1].Sec >= 0 {
+			f.updateProbeMeta(vfs.CleanPath(p), -1, tmsp[1].Time())
+		}
+		return 0
+	}
 	if len(tmsp) >= 2 && tmsp[1].Sec >= 0 {
 		mod := tmsp[1].Time()
 		if st := f.staging(); st != nil {
@@ -1107,10 +1303,16 @@ func (f *fuseFS) Release(_ string, fh uint64) int {
 	fp := h.file
 	h.file = nil
 	isWrite := h.isWrite
+	isProbe := h.isProbeSink
+	probePath := h.probePath
 	stagedID := h.stagedID
 	rel := h.readerRel
 	h.readerRel = nil
 	h.mu.Unlock()
+	if isProbe {
+		f.releaseProbeHandle(probePath)
+		return 0
+	}
 	if fp != nil {
 		_ = fp.Close()
 	}
@@ -1131,6 +1333,9 @@ func (f *fuseFS) Read(_ string, buff []byte, ofst int64, fh uint64) int {
 	h, ok := f.getHandle(fh)
 	if !ok {
 		return -fuse.EBADF
+	}
+	if h.isProbeSink {
+		return 0
 	}
 	h.mu.Lock()
 	mat := h.materialized
@@ -1197,6 +1402,9 @@ func (f *fuseFS) Mkdir(p string, _ uint32) int {
 	if f.vfs.ReadOnly() {
 		return -fuse.EROFS
 	}
+	if vfs.IsOSProbePath(p) {
+		return -fuse.EACCES
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if _, err := f.vfs.Mkdir(ctx, p); err != nil {
@@ -1211,6 +1419,24 @@ func (f *fuseFS) Rename(oldpath, newpath string) int {
 	}
 	oldClean := vfs.CleanPath(oldpath)
 	newClean := vfs.CleanPath(newpath)
+	oldProbe := vfs.IsOSProbePath(oldClean)
+	newProbe := vfs.IsOSProbePath(newClean)
+	if oldProbe && newProbe {
+		f.mu.Lock()
+		if m, ok := f.probeFiles[oldClean]; ok {
+			delete(f.probeFiles, oldClean)
+			m.expiresAt = time.Now().Add(probeMetaTTL)
+			f.probeFiles[newClean] = m
+		}
+		f.mu.Unlock()
+		return 0
+	}
+	if oldProbe {
+		return -fuse.ENOENT
+	}
+	if newProbe {
+		return -fuse.EACCES
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -1270,6 +1496,13 @@ func (f *fuseFS) Rename(oldpath, newpath string) int {
 func (f *fuseFS) Unlink(p string) int {
 	if f.vfs.ReadOnly() {
 		return -fuse.EROFS
+	}
+	if vfs.IsOSProbePath(p) {
+		clean := vfs.CleanPath(p)
+		f.mu.Lock()
+		delete(f.probeFiles, clean)
+		f.mu.Unlock()
+		return 0
 	}
 	clean := vfs.CleanPath(p)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

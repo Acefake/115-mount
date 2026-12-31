@@ -28,7 +28,7 @@ import (
 )
 
 // version 可通过 -ldflags "-X main.version=x.y.z" 在发版时注入。
-var version = "0.4.3"
+var version = "0.4.4"
 
 func main() {
 	ringLog := diag.NewRingLog(500)

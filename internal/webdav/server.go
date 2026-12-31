@@ -245,6 +245,10 @@ func (s *Server) writableFS() *vfs.FS {
 }
 
 func (s *Server) handleMkcol(w http.ResponseWriter, r *http.Request, rel string) {
+	if isOSProbePath(rel) {
+		http.Error(w, "忽略系统元数据目录", http.StatusForbidden)
+		return
+	}
 	if _, err := s.writableFS().Mkdir(r.Context(), rel); err != nil {
 		s.writeErr(w, err)
 		return
@@ -268,6 +272,20 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request, rel string) 
 		dstRel = "/"
 	}
 	dstRel = vfs.CleanPath(dstRel)
+	oldProbe := isOSProbePath(rel)
+	newProbe := isOSProbePath(dstRel)
+	if oldProbe && newProbe {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if oldProbe {
+		http.NotFound(w, r)
+		return
+	}
+	if newProbe {
+		http.Error(w, "不允许将文件重命名为系统元数据文件名", http.StatusForbidden)
+		return
+	}
 	if st := s.fs.Staging(); st != nil {
 		oldParent, oldErr := s.fs.Resolve(r.Context(), path.Dir(rel))
 		newParent, newErr := s.fs.Resolve(r.Context(), path.Dir(dstRel))
@@ -327,6 +345,10 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request, rel string) 
 }
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, rel string) {
+	if isOSProbePath(rel) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if st := s.fs.Staging(); st != nil {
 		if targetNode, nErr := s.fs.Resolve(r.Context(), rel); nErr == nil && targetNode.Entry.IsDir {
 			for _, child := range st.RemoveByParentCID(targetNode.Entry.ID) {
@@ -360,6 +382,13 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, rel string
 func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, rel string) {
 	if s.uploads == nil {
 		http.Error(w, "上传队列未启用", http.StatusMethodNotAllowed)
+		return
+	}
+	if isOSProbePath(rel) {
+		if r.Body != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4<<20))
+		}
+		w.WriteHeader(http.StatusCreated)
 		return
 	}
 	parent, err := s.fs.Resolve(r.Context(), path.Dir(rel))

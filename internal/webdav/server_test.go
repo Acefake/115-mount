@@ -264,6 +264,55 @@ func TestWebDAVServer_OSProbeShortCircuitAndZeroByteAndAuth503(t *testing.T) {
 			t.Fatalf("expected 404 for OS probe %s, got %d", p, rec.Code)
 		}
 	}
+	// OS 虚拟探测文件 PUT/DELETE/MKCOL 也必须直接短路，绝不落盘、入队或穿透 115
+	for _, p := range []string{"/dav/._apple.jpg", "/dav/.DS_Store"} {
+		req := httptest.NewRequest(http.MethodPut, p, strings.NewReader("meta"))
+		rec := httptest.NewRecorder()
+		dav.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 sink for OS probe PUT %s, got %d", p, rec.Code)
+		}
+		req = httptest.NewRequest(http.MethodDelete, p, nil)
+		rec = httptest.NewRecorder()
+		dav.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("expected 204 sink for OS probe DELETE %s, got %d", p, rec.Code)
+		}
+	}
+	reqMk := httptest.NewRequest("MKCOL", "/dav/.Trashes", nil)
+	recMk := httptest.NewRecorder()
+	dav.ServeHTTP(recMk, reqMk)
+	if recMk.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for OS probe MKCOL /.Trashes, got %d", recMk.Code)
+	}
+	// MOVE 探测组合：probe->probe 204，probe->real 404，real->probe 403
+	reqMv := httptest.NewRequest("MOVE", "/dav/._tmp", nil)
+	reqMv.Header.Set("Destination", "http://example.com/dav/._final")
+	recMv := httptest.NewRecorder()
+	dav.ServeHTTP(recMv, reqMv)
+	if recMv.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for MOVE probe->probe, got %d", recMv.Code)
+	}
+	reqMv = httptest.NewRequest("MOVE", "/dav/._tmp", nil)
+	reqMv.Header.Set("Destination", "http://example.com/dav/real.txt")
+	recMv = httptest.NewRecorder()
+	dav.ServeHTTP(recMv, reqMv)
+	if recMv.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for MOVE probe->real, got %d", recMv.Code)
+	}
+	reqMv = httptest.NewRequest("MOVE", "/dav/real.txt", nil)
+	reqMv.Header.Set("Destination", "http://example.com/dav/._evil")
+	recMv = httptest.NewRecorder()
+	dav.ServeHTTP(recMv, reqMv)
+	if recMv.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for MOVE real->probe, got %d", recMv.Code)
+	}
+	if s := st.Stats(); s.Entries != 0 {
+		t.Fatalf("OS probe PUT must not touch StagingStore, got %+v", s)
+	}
+	if qs := q.Stats(); qs.Total != 0 {
+		t.Fatalf("OS probe PUT must not enqueue upload, got %+v", qs)
+	}
 	if apiCalls != 0 {
 		t.Fatalf("expected 0 upstream 115 calls for OS probes, got %d", apiCalls)
 	}

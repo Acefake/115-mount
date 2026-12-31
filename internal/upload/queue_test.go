@@ -2,6 +2,7 @@ package upload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -247,5 +248,80 @@ func TestQueue_Scale8000BoundedViewAndNoGoroutineExplosion(t *testing.T) {
 	q.Close()
 	if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
 		t.Fatalf("Queue.Close() took too long with 8000 pending tasks: %v", elapsed)
+	}
+}
+
+func TestQueue_RetryableEC115SliceBoundsAndListLimitDoneWindow(t *testing.T) {
+	if !isRetryableUploadErr(errors.New("115 秒传初始化失败: runtime error: slice bounds out of range [:7979] with capacity 144")) {
+		t.Fatalf("ec115 transient slice bounds error should be retryable")
+	}
+
+	// 验证当存在大量 queued 与若干 done 任务时，ListLimit(120) 会为最近完成记录预留窗口
+	blockCh := make(chan struct{})
+	var completed atomic.Int32
+	fb := &fakeBackend{
+		fn: func(ctx context.Context, _, name, _ string, _ func(pan115.UploadProgress)) (pan115.UploadResult, error) {
+			if completed.Add(1) <= 5 {
+				return pan115.UploadResult{FileID: "f-" + name, PickCode: "pc-" + name}, nil
+			}
+			select {
+			case <-blockCh:
+				return pan115.UploadResult{FileID: "f", PickCode: "p"}, nil
+			case <-ctx.Done():
+				return pan115.UploadResult{}, ctx.Err()
+			}
+		},
+	}
+	q := NewQueueWithBackend(nil, fb, nil, Config{Concurrency: 2, Debounce: 0})
+	defer func() {
+		close(blockCh)
+		q.Close()
+	}()
+
+	for i := 0; i < 300; i++ {
+		q.Enqueue("0", fmt.Sprintf("f-%03d.bin", i), "/tmp/unused", 128)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := q.Stats()
+		if st.Done == 5 && st.Active == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	view := q.ListLimit(120)
+	if len(view) != 120 {
+		t.Fatalf("expected 120 tasks in ListLimit, got %d", len(view))
+	}
+	doneInView := 0
+	for _, tk := range view {
+		if tk.State == StateDone {
+			doneInView++
+		}
+	}
+	if doneInView != 5 {
+		t.Fatalf("expected all 5 recent done tasks visible in ListLimit(120), got %d", doneInView)
+	}
+	// 小 limit 边界安全检查
+	for _, lim := range []int{1, 10, 29} {
+		if got := q.ListLimit(lim); len(got) != lim {
+			t.Fatalf("ListLimit(%d) len = %d, want %d", lim, len(got), lim)
+		}
+	}
+
+	// RecoverDirty 兜底过滤 OS 探测文件
+	st := vfs.NewStagingStore(t.TempDir(), 10<<20)
+	defer st.Close()
+	pe, _ := st.CreateOrReplace("0", "._junk.jpg", "", true)
+	_, _ = st.CloseWriter(pe.ID)
+	re, _ := st.CreateOrReplace("0", "real.jpg", "", true)
+	_, _ = st.CloseWriter(re.ID)
+	qRec := NewQueueWithBackend(nil, fb, st, Config{Concurrency: 1, Debounce: 0})
+	defer qRec.Close()
+	if n := qRec.RecoverDirty(); n != 1 {
+		t.Fatalf("RecoverDirty() = %d, want 1 (probe filtered)", n)
+	}
+	if _, exists := st.Lookup("0", "._junk.jpg"); exists {
+		t.Fatalf("RecoverDirty should remove OS probe entry from staging")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -283,6 +284,7 @@ func (s *StagingStore) loadManifest() {
 		return
 	}
 	changed := false
+	purgedProbe := 0
 	for _, e := range m.Entries {
 		if e == nil || e.ID == "" || e.Name == "" {
 			continue
@@ -294,6 +296,14 @@ func (s *StagingStore) loadManifest() {
 		if e.LocalPath == "" {
 			e.LocalPath = filepath.Join(s.dir, e.ID+".dat")
 		}
+		// 清理历史遗留的 OS 虚拟元数据文件（如 macOS FUSE-T 伴生的 ._* / .DS_Store），
+		// 避免重启后堵塞上传队列并污染远端网盘。
+		if IsOSProbeName(e.Name) {
+			_ = os.Remove(e.LocalPath)
+			purgedProbe++
+			changed = true
+			continue
+		}
 		info, err := os.Stat(e.LocalPath)
 		if err != nil {
 			changed = true
@@ -302,9 +312,11 @@ func (s *StagingStore) loadManifest() {
 		e.Size = info.Size()
 		e.OpenReaders = 0
 		e.OpenWriters = 0
-		// 崩溃恢复：未完成的写入/上传统一转为 dirty，等待队列重新调度。
-		if e.State == StagedWriting || e.State == StagedUploading {
+		// 崩溃/重启恢复：未完成的写入、上传以及历史失败条目统一转为 dirty，等待队列重新调度。
+		if e.State == StagedWriting || e.State == StagedUploading || e.State == StagedError {
 			e.State = StagedDirty
+			e.LastError = ""
+			e.UploadTaskID = ""
 			changed = true
 		}
 		if !e.Materialized && e.State != StagedClean {
@@ -312,9 +324,23 @@ func (s *StagingStore) loadManifest() {
 			changed = true
 			continue
 		}
+		// 防止异常 manifest 中同 ID 或同 (ParentCID, Name) 重复记录造成计数与索引漂移。
+		if prev, dupID := s.byID[e.ID]; dupID {
+			s.indexDeleteLocked(prev.ParentCID, prev.Name, prev.ID)
+			s.removeByIDLocked(prev)
+			changed = true
+		}
+		if prev, dupKey := s.byKey[stageKey{parentCID: e.ParentCID, name: e.Name}]; dupKey {
+			s.indexDeleteLocked(prev.ParentCID, prev.Name, prev.ID)
+			s.removeByIDLocked(prev)
+			changed = true
+		}
 		s.byID[e.ID] = e
 		s.indexPutLocked(e)
 		s.accountEntryLocked(e, 1)
+	}
+	if purgedProbe > 0 {
+		log.Printf("[staging] 启动自动清理 %d 个系统元数据垃圾暂存条目（._* / .DS_Store 等）", purgedProbe)
 	}
 	if changed {
 		s.flushManifestNowLocked()
@@ -506,7 +532,7 @@ func (s *StagingStore) ListDir(parentCID string) []StagedEntry {
 	return out
 }
 
-// ListDirty 返回所有待上传的 dirty 条目（用于启动恢复调度）。
+// ListDirty 返回所有待上传的 dirty 条目（按 ParentCID/Name 稳定排序，提升重启恢复时的目录缓存局部性）。
 func (s *StagingStore) ListDirty() []StagedEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -516,6 +542,15 @@ func (s *StagingStore) ListDirty() []StagedEntry {
 			out = append(out, cloneStaged(e))
 		}
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ParentCID != out[j].ParentCID {
+			return out[i].ParentCID < out[j].ParentCID
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 

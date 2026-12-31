@@ -431,3 +431,59 @@ func TestStagingStore_Scale8000EntriesAndStatsConsistency(t *testing.T) {
 		t.Fatalf("recovered stats mismatch: got %+v want entries=%d bytes=4096", s2, afterStats.Entries)
 	}
 }
+
+func TestStagingStore_PurgesLegacyOSProbesRecoversErrorAndSortsListDirty(t *testing.T) {
+	dir := t.TempDir()
+	st := NewStagingStore(dir, 10<<20)
+
+	// 模拟历史版本在 manifest 中遗留的 ._* / .DS_Store（含 dirty 和 clean）以及真实失败/待传文件
+	probeDirty, err := st.CreateOrReplace("cid-b", "._photo.jpg", "", true)
+	if err != nil {
+		t.Fatalf("CreateOrReplace probeDirty failed: %v", err)
+	}
+	_, _ = st.CloseWriter(probeDirty.ID)
+
+	probeClean, err := st.CreateOrReplace("cid-a", ".DS_Store", "r-ds", true)
+	if err != nil {
+		t.Fatalf("CreateOrReplace probeClean failed: %v", err)
+	}
+	probeClean, _ = st.CloseWriter(probeClean.ID)
+	st.MarkClean(probeClean.ID, probeClean.Generation, "r-ds", "pc-ds")
+
+	realB, _ := st.CreateOrReplace("cid-b", "z.txt", "", true)
+	_, _ = st.CloseWriter(realB.ID)
+
+	realA2, _ := st.CreateOrReplace("cid-a", "b.txt", "", true)
+	realA2, _ = st.CloseWriter(realA2.ID)
+	st.MarkError(realA2.ID, realA2.Generation, "slice bounds out of range")
+
+	realA1, _ := st.CreateOrReplace("cid-a", "a.txt", "", true)
+	_, _ = st.CloseWriter(realA1.ID)
+
+	st.Close()
+
+	// 重启加载后：._* 和 .DS_Store 必须全部清除且本地 .dat 已删，StagedError 真实文件恢复为 dirty，且按 (ParentCID, Name) 排序
+	st2 := NewStagingStore(dir, 10<<20)
+	defer st2.Close()
+
+	if _, err := os.Stat(probeDirty.LocalPath); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy ._ dat file removed, err=%v", err)
+	}
+	if _, err := os.Stat(probeClean.LocalPath); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy .DS_Store dat file removed, err=%v", err)
+	}
+	if s := st2.Stats(); s.Entries != 3 || s.DirtyCount != 3 || s.ErrorCount != 0 {
+		t.Fatalf("unexpected stats after reload purge & error recovery: %+v", s)
+	}
+	dirty := st2.ListDirty()
+	if len(dirty) != 3 {
+		t.Fatalf("expected 3 sorted dirty entries, got %d", len(dirty))
+	}
+	want := []string{"cid-a/a.txt", "cid-a/b.txt", "cid-b/z.txt"}
+	for i, w := range want {
+		got := dirty[i].ParentCID + "/" + dirty[i].Name
+		if got != w {
+			t.Fatalf("dirty[%d] = %q, want %q (full=%+v)", i, got, w, dirty)
+		}
+	}
+}

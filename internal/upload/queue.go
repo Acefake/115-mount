@@ -190,16 +190,22 @@ func (q *Queue) Configure(debounce time.Duration) {
 	}
 }
 
-// RecoverDirty 扫描 StagingStore 中未完成的 dirty 条目并重新入队（用于崩溃/重启恢复）。
+// RecoverDirty 扫描 StagingStore 中未完成的 dirty 条目并重新入队（用于崩溃/重启恢复，同时兜底过滤 OS 虚拟探测文件）。
 func (q *Queue) RecoverDirty() int {
 	if q.staging == nil {
 		return 0
 	}
 	items := q.staging.ListDirty()
+	recovered := 0
 	for _, e := range items {
+		if vfs.IsOSProbeName(e.Name) {
+			q.staging.Remove(e.ParentCID, e.Name)
+			continue
+		}
 		q.EnqueueStaged(e, false)
+		recovered++
 	}
-	return len(items)
+	return recovered
 }
 
 // Enqueue 将本地文件直接加入异步上传队列（向后兼容旧调用）。
@@ -516,6 +522,8 @@ func (q *Queue) ClearDone() int {
 		kept = append(kept, id)
 	}
 	q.order = kept
+	q.terminalQ = nil
+	q.terminalHd = 0
 	return removed
 }
 
@@ -597,9 +605,21 @@ func (q *Queue) ListLimit(limit int) []Task {
 			}
 		}
 	}
-	// 3. 接着展示最早即将出队的一批排队任务（正序前若干条）与最新终态记录（倒序）
+	// 3. 接着展示最早即将出队的一批排队任务与最新终态记录；当排队数远大于 limit 时，
+	// 为最新完成/取消记录预留小窗口，避免界面被排队任务占满而看不到刚传完的文件。
+	reserveTerminal := 0
+	if q.stats.Done+q.stats.Canceled > 0 && q.stats.Queued > 0 && limit >= 30 {
+		remaining := limit - len(out)
+		if remaining > 10 {
+			reserveTerminal = min(20, remaining/5)
+			if avail := q.stats.Done + q.stats.Canceled; reserveTerminal > avail {
+				reserveTerminal = avail
+			}
+		}
+	}
+	queuedCap := limit - reserveTerminal
 	if q.stats.Queued > 0 {
-		for i := 0; i < len(q.order) && len(out) < limit; i++ {
+		for i := 0; i < len(q.order) && len(out) < queuedCap; i++ {
 			id := q.order[i]
 			if _, dup := added[id]; dup {
 				continue
@@ -611,12 +631,26 @@ func (q *Queue) ListLimit(limit int) []Task {
 		}
 	}
 	if q.stats.Done+q.stats.Canceled > 0 {
-		for i := len(q.order) - 1; i >= 0 && len(out) < limit; i-- {
+		// 倒序扫描 terminalQ（O(<=200) 且按实际完成顺序最新在前），避免万级排队时扫整条 q.order。
+		for i := len(q.terminalQ) - 1; i >= q.terminalHd && len(out) < limit; i-- {
+			id := q.terminalQ[i]
+			if _, dup := added[id]; dup {
+				continue
+			}
+			if rt, ok := q.tasks[id]; ok && (rt.task.State == StateDone || rt.task.State == StateCanceled) {
+				out = append(out, *rt.task)
+				added[id] = struct{}{}
+			}
+		}
+	}
+	// 若终态条数少于预留窗口，再把空余名额补给排队任务。
+	if q.stats.Queued > 0 && len(out) < limit {
+		for i := 0; i < len(q.order) && len(out) < limit; i++ {
 			id := q.order[i]
 			if _, dup := added[id]; dup {
 				continue
 			}
-			if rt, ok := q.tasks[id]; ok && isTerminalState(rt.task.State) {
+			if rt, ok := q.tasks[id]; ok && rt.task.State == StateQueued {
 				out = append(out, *rt.task)
 				added[id] = struct{}{}
 			}
@@ -720,6 +754,7 @@ func isRetryableUploadErr(err error) bool {
 		strings.Contains(msg, "eof") ||
 		strings.Contains(msg, "限频") ||
 		strings.Contains(msg, "temporarily") ||
+		strings.Contains(msg, "slice bounds out of range") ||
 		strings.Contains(msg, "502") ||
 		strings.Contains(msg, "503") ||
 		strings.Contains(msg, "504") ||
