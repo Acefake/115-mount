@@ -191,6 +191,7 @@ type smbSession struct {
 	challenge     [8]byte
 	preauthHash   [64]byte
 	signingKey    []byte
+	signer        *smbSigner
 	authenticated bool
 	trees         map[uint32]*smbTree
 }
@@ -242,6 +243,44 @@ type smbConn struct {
 	cancel   context.CancelFunc
 }
 
+const smbReadFrameHeaderLen = 4 + smb2HeaderSize + 16 // 84 字节：NetBIOS(4) + SMB2 头(64) + READ 响应固定体(16)
+
+var smbFrameTierSizes = [4]int{
+	smbReadFrameHeaderLen + (64 << 10),
+	smbReadFrameHeaderLen + (256 << 10),
+	smbReadFrameHeaderLen + (1 << 20),
+	smbReadFrameHeaderLen + (4 << 20),
+}
+
+var smbFramePools = [4]sync.Pool{
+	{New: func() any { b := make([]byte, smbFrameTierSizes[0]); return &b }},
+	{New: func() any { b := make([]byte, smbFrameTierSizes[1]); return &b }},
+	{New: func() any { b := make([]byte, smbFrameTierSizes[2]); return &b }},
+	{New: func() any { b := make([]byte, smbFrameTierSizes[3]); return &b }},
+}
+
+func getSMBFrame(need int) (*[]byte, int) {
+	for tier, sz := range smbFrameTierSizes {
+		if need <= sz {
+			bp := smbFramePools[tier].Get().(*[]byte)
+			if cap(*bp) < need {
+				b := make([]byte, sz)
+				bp = &b
+			}
+			return bp, tier
+		}
+	}
+	b := make([]byte, need)
+	return &b, -1
+}
+
+func putSMBFrame(bp *[]byte, tier int) {
+	if tier >= 0 && tier < len(smbFrameTierSizes) && bp != nil && cap(*bp) == smbFrameTierSizes[tier] {
+		*bp = (*bp)[:smbFrameTierSizes[tier]]
+		smbFramePools[tier].Put(bp)
+	}
+}
+
 func (s *Server) serveConn(raw net.Conn) {
 	ctx, cancel := context.WithCancel(context.Background())
 	sc := &smbConn{
@@ -265,6 +304,7 @@ func (s *Server) serveConn(raw net.Conn) {
 	}()
 
 	var hdr [4]byte
+	readBuf := make([]byte, 0, 4096)
 	for {
 		if _, err := io.ReadFull(raw, hdr[:]); err != nil {
 			return
@@ -280,7 +320,12 @@ func (s *Server) serveConn(raw net.Conn) {
 		if pktLen < 4 || pktLen > (16<<20) {
 			return
 		}
-		pkt := make([]byte, pktLen)
+		if cap(readBuf) < pktLen {
+			readBuf = make([]byte, pktLen)
+		} else {
+			readBuf = readBuf[:pktLen]
+		}
+		pkt := readBuf
 		if _, err := io.ReadFull(raw, pkt); err != nil {
 			return
 		}
@@ -313,15 +358,24 @@ func (s *Server) serveConn(raw net.Conn) {
 			if canAsync {
 				sc.readSem <- struct{}{}
 				sc.readWg.Add(1)
-				go func(p []byte, boundFH *smbHandle) {
-					defer sc.readWg.Done()
-					defer func() { <-sc.readSem }()
-					defer sc.putHandleRef(boundFH)
-					resp := sc.handleAsyncReadPacket(h, p, boundFH)
-					if len(resp) > 0 {
-						_ = sc.writePacket(resp)
-					}
-				}(pkt, fh)
+				if len(pkt) <= 128 {
+					var reqInline [128]byte
+					n := copy(reqInline[:], pkt)
+					go func(rc [128]byte, rLen int, boundFH *smbHandle) {
+						defer sc.readWg.Done()
+						defer func() { <-sc.readSem }()
+						defer sc.putHandleRef(boundFH)
+						sc.serveAsyncRead(h, rc[:rLen], boundFH)
+					}(reqInline, n, fh)
+				} else {
+					reqClone := append([]byte(nil), pkt...)
+					go func(p []byte, boundFH *smbHandle) {
+						defer sc.readWg.Done()
+						defer func() { <-sc.readSem }()
+						defer sc.putHandleRef(boundFH)
+						sc.serveAsyncRead(h, p, boundFH)
+					}(reqClone, fh)
+				}
 				continue
 			}
 		}
@@ -332,22 +386,36 @@ func (s *Server) serveConn(raw net.Conn) {
 				return
 			}
 		}
+		// 若单次大写入使 readBuf 膨胀超过 1 MiB，交由 GC 回收避免空闲连接常驻占内存（P4）。
+		if cap(readBuf) > int(maxTransactSize) {
+			readBuf = make([]byte, 0, 4096)
+		}
 	}
 }
 
 func (c *smbConn) writePacket(payload []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	n := len(payload)
+	if n <= 4096 {
+		var stack [4 + 4096]byte
+		stack[0] = 0x00
+		stack[1] = byte(n >> 16)
+		stack[2] = byte(n >> 8)
+		stack[3] = byte(n)
+		copy(stack[4:], payload)
+		c.writeMu.Lock()
+		_, err := c.conn.Write(stack[:4+n])
+		c.writeMu.Unlock()
+		return err
+	}
 	var hdr [4]byte
 	hdr[0] = 0x00
 	hdr[1] = byte(n >> 16)
 	hdr[2] = byte(n >> 8)
 	hdr[3] = byte(n)
-	if _, err := c.conn.Write(hdr[:]); err != nil {
-		return err
-	}
-	_, err := c.conn.Write(payload)
+	bufs := net.Buffers{hdr[:], payload}
+	c.writeMu.Lock()
+	_, err := bufs.WriteTo(c.conn)
+	c.writeMu.Unlock()
 	return err
 }
 
@@ -377,30 +445,127 @@ func (c *smbConn) putHandleRef(fh *smbHandle) {
 	}
 }
 
-func (c *smbConn) handleAsyncReadPacket(h smb2Header, msg []byte, fh *smbHandle) []byte {
+func (c *smbConn) serveAsyncRead(h smb2Header, msg []byte, fh *smbHandle) {
 	c.stateMu.RLock()
-	dialect := c.dialect
 	sess := c.sessions[h.SessionID]
-	var signingKey []byte
+	var signer *smbSigner
 	authOK := sess != nil && sess.authenticated
 	if authOK {
-		signingKey = sess.signingKey
+		signer = sess.signer
 	}
 	c.stateMu.RUnlock()
 
-	if !authOK {
-		return buildSMB2ErrorResponse(h, statusUserSessionDeleted, h.SessionID, h.TreeID)
+	sendSignedErr := func(status uint32) {
+		resp := buildSMB2ErrorResponse(h, status, h.SessionID, h.TreeID)
+		if signer != nil {
+			signer.sign(resp)
+		}
+		_ = c.writePacket(resp)
 	}
-	if len(signingKey) > 0 {
-		if h.Flags&smb2FlagSigned == 0 || !verifySMB2Signature(dialect, signingKey, msg) {
-			return buildSMB2ErrorResponse(h, statusAccessDenied, h.SessionID, h.TreeID)
+
+	if !authOK {
+		_ = c.writePacket(buildSMB2ErrorResponse(h, statusUserSessionDeleted, h.SessionID, h.TreeID))
+		return
+	}
+	if signer != nil {
+		if h.Flags&smb2FlagSigned == 0 || !signer.verify(msg) {
+			sendSignedErr(statusAccessDenied)
+			return
 		}
 	}
-	resp := c.readFromHandle(h, msg, fh)
-	if len(resp) > 0 && len(signingKey) > 0 {
-		signSMB2Message(dialect, signingKey, resp)
+
+	body := msg[smb2HeaderSize:]
+	reqLen := binary.LittleEndian.Uint32(body[4:8])
+	offset := binary.LittleEndian.Uint64(body[8:16])
+	if fh.isDir {
+		sendSignedErr(statusFileIsADirectory)
+		return
 	}
-	return resp
+	if offset > math.MaxInt64 {
+		sendSignedErr(statusEndOfFile)
+		return
+	}
+	if reqLen > maxReadSize {
+		reqLen = maxReadSize
+	}
+	if reqLen == 0 {
+		var respBody [17]byte
+		binary.LittleEndian.PutUint16(respBody[0:2], 17)
+		respBody[2] = smb2HeaderSize + 16
+		resp := buildSMB2Response(h, statusSuccess, h.SessionID, h.TreeID, respBody[:])
+		if signer != nil {
+			signer.sign(resp)
+		}
+		_ = c.writePacket(resp)
+		return
+	}
+
+	bp, tier := getSMBFrame(smbReadFrameHeaderLen + int(reqLen))
+	defer putSMBFrame(bp, tier)
+	frame := *bp
+	dst := frame[smbReadFrameHeaderLen : smbReadFrameHeaderLen+int(reqLen)]
+
+	fh.mu.Lock()
+	localFile := fh.file
+	materialized := fh.materialized
+	node := fh.node
+	fh.mu.Unlock()
+
+	var n int
+	var err error
+	if materialized && localFile != nil {
+		fh.mu.Lock()
+		if fh.file != nil {
+			n, err = fh.file.ReadAt(dst, int64(offset))
+		} else {
+			err = io.EOF
+		}
+		fh.mu.Unlock()
+		if errors.Is(err, io.EOF) && n > 0 {
+			err = nil
+		}
+	} else {
+		if int64(offset) >= node.Entry.Size {
+			sendSignedErr(statusEndOfFile)
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.ctx, 60*time.Second)
+		n, err = c.srv.fs.ReadAtNode(ctx, node, dst, int64(offset))
+		cancel()
+		if errors.Is(err, io.EOF) && n > 0 {
+			err = nil
+		}
+	}
+
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			sendSignedErr(statusEndOfFile)
+			return
+		}
+		sendSignedErr(mapVFSError(err))
+		return
+	}
+	if n == 0 {
+		sendSignedErr(statusEndOfFile)
+		return
+	}
+
+	pktLen := smb2HeaderSize + 16 + n
+	frame[0] = 0x00
+	frame[1] = byte(pktLen >> 16)
+	frame[2] = byte(pktLen >> 8)
+	frame[3] = byte(pktLen)
+	writeSMB2ResponseHeader(frame[4:4+smb2HeaderSize], h, statusSuccess, h.SessionID, h.TreeID)
+	clear(frame[4+smb2HeaderSize : smbReadFrameHeaderLen])
+	binary.LittleEndian.PutUint16(frame[68:70], 17) // StructureSize
+	frame[70] = smb2HeaderSize + 16                 // DataOffset = 80
+	binary.LittleEndian.PutUint32(frame[72:76], uint32(n))
+	if signer != nil {
+		signer.sign(frame[4 : 4+pktLen])
+	}
+	c.writeMu.Lock()
+	_, _ = c.conn.Write(frame[:4+pktLen])
+	c.writeMu.Unlock()
 }
 
 type compoundState struct {
@@ -412,9 +577,8 @@ type compoundState struct {
 }
 
 type dispatchedResp struct {
-	data       []byte
-	dialect    uint16
-	signingKey []byte
+	data   []byte
+	signer *smbSigner
 }
 
 func (c *smbConn) handlePacket(pkt []byte) []byte {
@@ -439,12 +603,11 @@ func (c *smbConn) handlePacket(pkt []byte) []byte {
 			off = len(pkt)
 		}
 
-		resp, dialect, signingKey := c.dispatchCommand(h, msg, &cs)
+		resp, signer := c.dispatchCommand(h, msg, &cs)
 		if len(resp) > 0 {
 			responses = append(responses, dispatchedResp{
-				data:       resp,
-				dialect:    dialect,
-				signingKey: signingKey,
+				data:   resp,
+				signer: signer,
 			})
 		}
 	}
@@ -453,13 +616,13 @@ func (c *smbConn) handlePacket(pkt []byte) []byte {
 	}
 	if len(responses) == 1 {
 		r := responses[0]
-		if len(r.signingKey) > 0 {
-			signSMB2Message(r.dialect, r.signingKey, r.data)
+		if r.signer != nil {
+			r.signer.sign(r.data)
 		}
 		return r.data
 	}
 
-	// 组装 Compound 响应：除末条外每条 8 字节对齐并写入 NextCommand，再使用捕获的 signingKey 分别签名（兼容 CLOSE+LOGOFF）。
+	// 组装 Compound 响应：除末条外每条 8 字节对齐并写入 NextCommand，再使用捕获的 signer 分别签名（兼容 CLOSE+LOGOFF）。
 	var out bytes.Buffer
 	for i, r := range responses {
 		isLast := i == len(responses)-1
@@ -470,15 +633,15 @@ func (c *smbConn) handlePacket(pkt []byte) []byte {
 			copy(chunk, r.data)
 			binary.LittleEndian.PutUint32(chunk[20:24], uint32(paddedLen))
 		}
-		if len(r.signingKey) > 0 {
-			signSMB2Message(r.dialect, r.signingKey, chunk)
+		if r.signer != nil {
+			r.signer.sign(chunk)
 		}
 		out.Write(chunk)
 	}
 	return out.Bytes()
 }
 
-func (c *smbConn) dispatchCommand(h smb2Header, msg []byte, cs *compoundState) (resp []byte, dialect uint16, signingKey []byte) {
+func (c *smbConn) dispatchCommand(h smb2Header, msg []byte, cs *compoundState) (resp []byte, signer *smbSigner) {
 	related := h.Flags&smb2FlagRelatedOps != 0
 	if related {
 		if h.SessionID == 0 || h.SessionID == ^uint64(0) {
@@ -495,46 +658,44 @@ func (c *smbConn) dispatchCommand(h smb2Header, msg []byte, cs *compoundState) (
 	}
 
 	if h.Command == cmdNegotiate {
-		return c.handleNegotiate(h, msg), 0, nil
+		return c.handleNegotiate(h, msg), nil
 	}
 	if h.Command == cmdSessionSetup {
-		resp, dialect, signingKey = c.handleSessionSetup(h, msg)
+		resp, signer = c.handleSessionSetup(h, msg)
 		if len(resp) >= smb2HeaderSize {
 			cs.sessionID = binary.LittleEndian.Uint64(resp[40:48])
 		}
-		return resp, dialect, signingKey
+		return resp, signer
 	}
 	if h.Command == cmdCancel {
-		return nil, 0, nil
+		return nil, nil
 	}
 	if h.Command == cmdEcho {
 		c.stateMu.RLock()
-		dialect = c.dialect
 		if sess := c.sessions[h.SessionID]; sess != nil && sess.authenticated {
-			signingKey = sess.signingKey
+			signer = sess.signer
 		}
 		c.stateMu.RUnlock()
 		var body [4]byte
 		binary.LittleEndian.PutUint16(body[0:2], 4)
-		return buildSMB2Response(h, statusSuccess, h.SessionID, h.TreeID, body[:]), dialect, signingKey
+		return buildSMB2Response(h, statusSuccess, h.SessionID, h.TreeID, body[:]), signer
 	}
 
 	// 校验已认证会话与强制入站签名（MS-SMB2 §3.3.5.2.4）
 	c.stateMu.RLock()
-	dialect = c.dialect
 	sess := c.sessions[h.SessionID]
 	authOK := sess != nil && sess.authenticated
 	if authOK {
-		signingKey = sess.signingKey
+		signer = sess.signer
 	}
 	c.stateMu.RUnlock()
 
 	if !authOK {
-		return buildSMB2ErrorResponse(h, statusUserSessionDeleted, h.SessionID, h.TreeID), dialect, nil
+		return buildSMB2ErrorResponse(h, statusUserSessionDeleted, h.SessionID, h.TreeID), nil
 	}
-	if len(signingKey) > 0 {
-		if h.Flags&smb2FlagSigned == 0 || !verifySMB2Signature(dialect, signingKey, msg) {
-			return buildSMB2ErrorResponse(h, statusAccessDenied, h.SessionID, h.TreeID), dialect, signingKey
+	if signer != nil {
+		if h.Flags&smb2FlagSigned == 0 || !signer.verify(msg) {
+			return buildSMB2ErrorResponse(h, statusAccessDenied, h.SessionID, h.TreeID), signer
 		}
 	}
 
@@ -582,7 +743,7 @@ func (c *smbConn) dispatchCommand(h smb2Header, msg []byte, cs *compoundState) (
 	default:
 		resp = buildSMB2ErrorResponse(h, statusNotSupported, h.SessionID, h.TreeID)
 	}
-	return resp, dialect, signingKey
+	return resp, signer
 }
 
 func (c *smbConn) handleSMB1Negotiate() []byte {
@@ -731,21 +892,21 @@ func (c *smbConn) buildNegotiateResponse(req smb2Header, dialect uint16, with311
 	return buildSMB2Response(req, statusSuccess, 0, 0, body.Bytes())
 }
 
-func (c *smbConn) handleSessionSetup(h smb2Header, msg []byte) ([]byte, uint16, []byte) {
+func (c *smbConn) handleSessionSetup(h smb2Header, msg []byte) ([]byte, *smbSigner) {
 	if len(msg) < smb2HeaderSize+24 {
-		return buildSMB2ErrorResponse(h, statusInvalidParameter, h.SessionID, 0), 0, nil
+		return buildSMB2ErrorResponse(h, statusInvalidParameter, h.SessionID, 0), nil
 	}
 	body := msg[smb2HeaderSize:]
 	secOff := int(binary.LittleEndian.Uint16(body[12:14]))
 	secLen := int(binary.LittleEndian.Uint16(body[14:16]))
 	if secOff < smb2HeaderSize || secOff+secLen > len(msg) {
-		return buildSMB2ErrorResponse(h, statusInvalidParameter, h.SessionID, 0), 0, nil
+		return buildSMB2ErrorResponse(h, statusInvalidParameter, h.SessionID, 0), nil
 	}
 	secBuf := msg[secOff : secOff+secLen]
 
 	ntlmMsg, wrappedSPNEGO, ok := extractNTLMSSP(secBuf)
 	if !ok || len(ntlmMsg) < 12 {
-		return buildSMB2ErrorResponse(h, statusLogonFailure, h.SessionID, 0), 0, nil
+		return buildSMB2ErrorResponse(h, statusLogonFailure, h.SessionID, 0), nil
 	}
 	msgType := binary.LittleEndian.Uint32(ntlmMsg[8:12])
 
@@ -771,7 +932,7 @@ func (c *smbConn) handleSessionSetup(h smb2Header, msg []byte) ([]byte, uint16, 
 		challenge, type2, err := buildNTLMChallenge("YM-DRIVE", ntlmMsg)
 		if err != nil {
 			c.stateMu.Unlock()
-			return buildSMB2ErrorResponse(h, statusLogonFailure, sess.id, 0), 0, nil
+			return buildSMB2ErrorResponse(h, statusLogonFailure, sess.id, 0), nil
 		}
 		sess.challenge = challenge
 		outSec := type2
@@ -790,13 +951,13 @@ func (c *smbConn) handleSessionSetup(h smb2Header, msg []byte) ([]byte, uint16, 
 			sess.preauthHash = updatePreauthHash(sess.preauthHash, resp)
 		}
 		c.stateMu.Unlock()
-		return resp, 0, nil
+		return resp, nil
 	}
 
 	if msgType == 3 {
 		if sess == nil {
 			c.stateMu.Unlock()
-			return buildSMB2ErrorResponse(h, statusUserSessionDeleted, h.SessionID, 0), 0, nil
+			return buildSMB2ErrorResponse(h, statusUserSessionDeleted, h.SessionID, 0), nil
 		}
 		if dialect == dialectSMB311 {
 			sess.preauthHash = updatePreauthHash(sess.preauthHash, msg)
@@ -812,7 +973,7 @@ func (c *smbConn) handleSessionSetup(h smb2Header, msg []byte) ([]byte, uint16, 
 				delete(c.sessions, sess.id)
 			}
 			c.stateMu.Unlock()
-			return buildSMB2ErrorResponse(h, statusLogonFailure, sess.id, 0), 0, nil
+			return buildSMB2ErrorResponse(h, statusLogonFailure, sess.id, 0), nil
 		}
 
 		var signingKey []byte
@@ -824,9 +985,11 @@ func (c *smbConn) handleSessionSetup(h smb2Header, msg []byte) ([]byte, uint16, 
 		default:
 			signingKey = append([]byte(nil), sessionKey...)
 		}
+		signer := newSMBSigner(dialect, signingKey)
 
 		c.stateMu.Lock()
 		sess.signingKey = signingKey
+		sess.signer = signer
 		sess.authenticated = true
 		c.stateMu.Unlock()
 
@@ -842,11 +1005,11 @@ func (c *smbConn) handleSessionSetup(h smb2Header, msg []byte) ([]byte, uint16, 
 		copy(respBody[8:], outSec)
 
 		resp := buildSMB2Response(h, statusSuccess, sess.id, 0, respBody)
-		return resp, dialect, signingKey
+		return resp, signer
 	}
 
 	c.stateMu.Unlock()
-	return buildSMB2ErrorResponse(h, statusLogonFailure, h.SessionID, 0), 0, nil
+	return buildSMB2ErrorResponse(h, statusLogonFailure, h.SessionID, 0), nil
 }
 
 func (c *smbConn) handleLogoff(h smb2Header) []byte {
@@ -1081,14 +1244,9 @@ func (c *smbConn) handleCreate(h smb2Header, msg []byte, sess *smbSession, cs *c
 					if strings.HasPrefix(remoteID, "staged:") {
 						remoteID = ""
 					}
-					se, err := st.CreateOrReplace(node.ParentCID, node.Entry.Name, remoteID, true)
+					se, f, err := st.CreateOrReplaceOpen(node.ParentCID, node.Entry.Name, remoteID, true)
 					if err != nil {
 						return buildSMB2ErrorResponse(h, mapVFSError(err), h.SessionID, h.TreeID)
-					}
-					f, err := os.OpenFile(se.LocalPath, os.O_CREATE|os.O_RDWR, 0o600)
-					if err != nil {
-						st.CloseWriter(se.ID)
-						return buildSMB2ErrorResponse(h, statusAccessDenied, h.SessionID, h.TreeID)
 					}
 					if c.srv.uploads != nil {
 						c.srv.uploads.CancelByStagedID(se.ID)
@@ -1205,14 +1363,9 @@ func (c *smbConn) handleCreate(h smb2Header, msg []byte, sess *smbSession, cs *c
 			if st == nil {
 				return buildSMB2ErrorResponse(h, statusMediaWriteProtected, h.SessionID, h.TreeID)
 			}
-			se, err := st.CreateOrReplace(parentNode.Entry.ID, baseName, "", true)
+			se, f, err := st.CreateOrReplaceOpen(parentNode.Entry.ID, baseName, "", true)
 			if err != nil {
 				return buildSMB2ErrorResponse(h, mapVFSError(err), h.SessionID, h.TreeID)
-			}
-			f, err := os.OpenFile(se.LocalPath, os.O_CREATE|os.O_RDWR, 0o600)
-			if err != nil {
-				st.CloseWriter(se.ID)
-				return buildSMB2ErrorResponse(h, statusAccessDenied, h.SessionID, h.TreeID)
 			}
 			action = fileActionCreated
 			fh = &smbHandle{
@@ -1263,7 +1416,7 @@ func (c *smbConn) handleCreate(h smb2Header, msg []byte, sess *smbSession, cs *c
 		}
 		if wantQFid {
 			var d [32]byte
-			binary.LittleEndian.PutUint64(d[0:8], stableFileIndex(fh.node.Entry.ID+":"+fh.vfsPath))
+			binary.LittleEndian.PutUint64(d[0:8], stableFileIndexPair(fh.node.Entry.ID, fh.vfsPath))
 			binary.LittleEndian.PutUint64(d[8:16], 0x594D4452)
 			items = append(items, ctxItem{tag: "QFid", data: d[:]})
 		}
@@ -1636,13 +1789,13 @@ func (c *smbConn) handleWrite(h smb2Header, msg []byte, cs *compoundState) []byt
 	fh.mu.Lock()
 	// 若并发句柄触发了 CoW 截断切换到新版本路径，自动重绑 fh.file 防止写入旧孤儿文件（P1）。
 	if st := c.srv.fs.Staging(); st != nil && fh.stagedID != "" {
-		if cur, ok := st.GetByID(fh.stagedID); ok && cur.LocalPath != "" && cur.LocalPath != fh.localPath {
-			if nf, oErr := os.OpenFile(cur.LocalPath, os.O_CREATE|os.O_RDWR, 0o600); oErr == nil {
+		if curPath, ok := st.LocalPathByID(fh.stagedID); ok && curPath != "" && curPath != fh.localPath {
+			if nf, oErr := os.OpenFile(curPath, os.O_CREATE|os.O_RDWR, 0o600); oErr == nil {
 				if fh.file != nil {
 					_ = fh.file.Close()
 				}
 				fh.file = nf
-				fh.localPath = cur.LocalPath
+				fh.localPath = curPath
 			}
 		}
 	}
@@ -1744,53 +1897,55 @@ func (c *smbConn) handleQueryDirectory(h smb2Header, msg []byte, cs *compoundSta
 	readOnly := c.srv.cfg.ReadOnly || c.srv.fs.ReadOnly()
 	single := flags&dirReturnSingleEntry != 0
 
-	var encoded [][]byte
-	totalBytes := 0
+	initCap := outLimit
+	if initCap > 64<<10 {
+		initCap = 64 << 10
+	}
+	const hdrLen = smb2HeaderSize + 8
+	out := make([]byte, hdrLen, hdrLen+initCap)
+	prevStart := -1
+	count := 0
 	for fh.dirCursor < len(fh.dirEntries) {
-		rec, supported := encodeDirEntry(infoClass, fh.dirEntries[fh.dirCursor], readOnly)
+		entryStart := len(out)
+		var padLen int
+		if prevStart >= 0 {
+			aligned := align8(entryStart - hdrLen)
+			padLen = aligned - (entryStart - hdrLen)
+			entryStart = hdrLen + aligned
+			for i := 0; i < padLen; i++ {
+				out = append(out, 0)
+			}
+		}
+		var supported bool
+		out, supported = appendDirEntry(out, infoClass, fh.dirEntries[fh.dirCursor], readOnly)
 		if !supported {
 			return buildSMB2ErrorResponse(h, statusNotSupported, h.SessionID, h.TreeID)
 		}
-		needed := len(rec)
-		if len(encoded) > 0 {
-			prevPad := align8(len(encoded[len(encoded)-1])) - len(encoded[len(encoded)-1])
-			needed += prevPad
-		}
-		if totalBytes+needed > outLimit {
-			if len(encoded) == 0 {
+		dataBytes := len(out) - hdrLen
+		if dataBytes > outLimit {
+			if count == 0 {
 				return buildSMB2ErrorResponse(h, statusBufferTooSmall, h.SessionID, h.TreeID)
 			}
+			// 回滚本条及其对齐填充，保持上一条 NextEntryOffset 为 0。
+			out = out[:len(out)-(len(out)-entryStart)-padLen]
 			break
 		}
-		encoded = append(encoded, rec)
-		totalBytes += needed
+		if prevStart >= 0 {
+			binary.LittleEndian.PutUint32(out[prevStart:prevStart+4], uint32(entryStart-prevStart))
+		}
+		prevStart = entryStart
+		count++
 		fh.dirCursor++
 		if single {
 			break
 		}
 	}
 
-	var out bytes.Buffer
-	for i, rec := range encoded {
-		if i < len(encoded)-1 {
-			paddedLen := align8(len(rec))
-			binary.LittleEndian.PutUint32(rec[0:4], uint32(paddedLen))
-			out.Write(rec)
-			if pad := paddedLen - len(rec); pad > 0 {
-				out.Write(make([]byte, pad))
-			}
-		} else {
-			binary.LittleEndian.PutUint32(rec[0:4], 0)
-			out.Write(rec)
-		}
-	}
-
-	respBody := make([]byte, 8+out.Len())
-	binary.LittleEndian.PutUint16(respBody[0:2], 9)
-	binary.LittleEndian.PutUint16(respBody[2:4], smb2HeaderSize+8)
-	binary.LittleEndian.PutUint32(respBody[4:8], uint32(out.Len()))
-	copy(respBody[8:], out.Bytes())
-	return buildSMB2Response(h, statusSuccess, h.SessionID, h.TreeID, respBody)
+	writeSMB2ResponseHeader(out[:smb2HeaderSize], h, statusSuccess, h.SessionID, h.TreeID)
+	binary.LittleEndian.PutUint16(out[smb2HeaderSize:smb2HeaderSize+2], 9)
+	binary.LittleEndian.PutUint16(out[smb2HeaderSize+2:smb2HeaderSize+4], smb2HeaderSize+8)
+	binary.LittleEndian.PutUint32(out[smb2HeaderSize+4:smb2HeaderSize+8], uint32(len(out)-hdrLen))
+	return out
 }
 
 func (c *smbConn) handleQueryInfo(h smb2Header, msg []byte, cs *compoundState) []byte {

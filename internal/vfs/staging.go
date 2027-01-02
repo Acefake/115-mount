@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Acefake/115-mount/internal/provider"
@@ -72,7 +74,7 @@ type stageKey struct {
 }
 
 type stagingManifest struct {
-	Entries []*StagedEntry `json:"entries"`
+	Entries []StagedEntry `json:"entries"`
 }
 
 // StagingStore 管理共享的本地高速写回暂存盘视图（FUSE、SMB3、WebDAV 与上传队列共用）。
@@ -286,14 +288,49 @@ func normalizeCID(cid string) string {
 	return cid
 }
 
+var (
+	stageIDPrefix [16]byte
+	stageIDSeq    atomic.Uint64
+)
+
+func init() {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	hex.Encode(stageIDPrefix[:], b[:])
+}
+
 func newStageID() string {
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	return fmt.Sprintf("st-%d-%s", time.Now().UnixMilli(), hex.EncodeToString(b))
+	var buf [64]byte
+	b := append(buf[:0], "st-"...)
+	b = strconv.AppendInt(b, time.Now().UnixMilli(), 10)
+	b = append(b, '-')
+	b = append(b, stageIDPrefix[:]...)
+	b = append(b, '-')
+	b = strconv.AppendUint(b, stageIDSeq.Add(1), 10)
+	return string(b)
 }
 
 func (s *StagingStore) versionedPath(id string, gen uint64) string {
-	return filepath.Join(s.dir, fmt.Sprintf("%s-g%d.dat", id, gen))
+	var buf [128]byte
+	need := len(s.dir) + 1 + len(id) + 2 + 20 + 4
+	var b []byte
+	if need <= len(buf) {
+		b = buf[:0]
+	} else {
+		b = make([]byte, 0, need)
+	}
+	b = append(b, s.dir...)
+	if len(s.dir) > 0 {
+		last := s.dir[len(s.dir)-1]
+		if last != filepath.Separator && last != '/' {
+			b = append(b, filepath.Separator)
+		}
+	}
+	b = append(b, id...)
+	b = append(b, '-', 'g')
+	b = strconv.AppendUint(b, gen, 10)
+	b = append(b, ".dat"...)
+	return string(b)
 }
 
 func (s *StagingStore) releasePathLocked(p string) string {
@@ -333,8 +370,10 @@ func (s *StagingStore) loadManifest() {
 	}
 	changed := false
 	purgedProbe := 0
-	for _, e := range m.Entries {
-		if e == nil || e.ID == "" || e.Name == "" {
+	for i := range m.Entries {
+		eVal := m.Entries[i]
+		e := &eVal
+		if e.ID == "" || e.Name == "" {
 			continue
 		}
 		e.ParentCID = normalizeCID(e.ParentCID)
@@ -424,19 +463,18 @@ func (s *StagingStore) sweepOrphans() {
 	}
 }
 
-func (s *StagingStore) cloneManifestEntriesLocked() []*StagedEntry {
-	entries := make([]*StagedEntry, 0, len(s.byID))
+func (s *StagingStore) cloneManifestEntriesLocked() []StagedEntry {
+	entries := make([]StagedEntry, 0, len(s.byID))
 	for _, e := range s.byID {
 		if e.Deleted {
 			continue
 		}
-		cp := *e
-		entries = append(entries, &cp)
+		entries = append(entries, *e)
 	}
 	return entries
 }
 
-func marshalManifestEntries(entries []*StagedEntry) []byte {
+func marshalManifestEntries(entries []StagedEntry) []byte {
 	// 使用紧凑 JSON，将万级暂存条目的 manifest 体积与序列化耗时降低约 3 倍。
 	data, err := json.Marshal(stagingManifest{Entries: entries})
 	if err != nil {
@@ -445,7 +483,7 @@ func marshalManifestEntries(entries []*StagedEntry) []byte {
 	return data
 }
 
-func (s *StagingStore) snapshotManifestLocked() (uint64, []*StagedEntry) {
+func (s *StagingStore) snapshotManifestLocked() (uint64, []StagedEntry) {
 	s.manifestSeq++
 	return s.manifestSeq, s.cloneManifestEntriesLocked()
 }
@@ -573,6 +611,19 @@ func (s *StagingStore) GetByID(id string) (StagedEntry, bool) {
 	return cloneStaged(e), true
 }
 
+// LocalPathByID 仅返回暂存条目的当前版本路径，避免热点写路径拷贝完整 StagedEntry。
+func (s *StagingStore) LocalPathByID(id string) (string, bool) {
+	s.mu.Lock()
+	e, ok := s.byID[id]
+	if !ok {
+		s.mu.Unlock()
+		return "", false
+	}
+	p := e.LocalPath
+	s.mu.Unlock()
+	return p, true
+}
+
 // ListDir 返回某目录下所有暂存覆盖条目（包含 Deleted 墓碑，供 Overlay 合并；O(当前目录条目数)）。
 func (s *StagingStore) ListDir(parentCID string) []StagedEntry {
 	parentCID = normalizeCID(parentCID)
@@ -654,6 +705,15 @@ func (s *StagingStore) checkCapacityForWriteLocked(additionalBytes int64) (toRem
 
 // CreateOrReplace 创建新文件或打开覆盖写句柄（truncate=true 或旧路径正被只读快照/上传持有时自动分配新版本路径，避免破坏在途快照）。
 func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncate bool) (StagedEntry, error) {
+	cp, f, err := s.CreateOrReplaceOpen(parentCID, name, remoteID, truncate)
+	if f != nil {
+		_ = f.Close()
+	}
+	return cp, err
+}
+
+// CreateOrReplaceOpen 与 CreateOrReplace 语义相同，但直接返回已打开的可写文件句柄，避免调用方重复 open/close。
+func (s *StagingStore) CreateOrReplaceOpen(parentCID, name, remoteID string, truncate bool) (StagedEntry, *os.File, error) {
 	parentCID = normalizeCID(parentCID)
 	now := time.Now()
 	s.mu.Lock()
@@ -661,13 +721,14 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 	if capErr != nil {
 		s.mu.Unlock()
 		removeFilesBestEffort(evictPaths...)
-		return StagedEntry{}, capErr
+		return StagedEntry{}, nil, capErr
 	}
 
 	k := stageKey{parentCID: parentCID, name: name}
 	existing, ok := s.byKey[k]
 	if ok && !existing.Deleted {
 		var oldToDelete string
+		var openFile *os.File
 		writerReserved := false
 		needCoW := !truncate && existing.Materialized && (s.pathRefs[existing.LocalPath] > 0 || existing.State == StagedUploading)
 		if truncate {
@@ -677,9 +738,9 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 			if err != nil {
 				s.mu.Unlock()
 				removeFilesBestEffort(evictPaths...)
-				return StagedEntry{}, err
+				return StagedEntry{}, nil, err
 			}
-			_ = f.Close()
+			openFile = f
 			oldPath := existing.LocalPath
 			s.mutateEntryLocked(existing, func() {
 				existing.LocalPath = newPath
@@ -734,14 +795,14 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 				extraDel := releaseOrigWriter()
 				s.mu.Unlock()
 				removeFilesBestEffort(append(evictPaths, newPath, deferredOld, extraDel)...)
-				return StagedEntry{}, copyErr
+				return StagedEntry{}, nil, copyErr
 			}
 			cur, stillOK := s.byKey[k]
 			if !stillOK || cur.Deleted {
 				extraDel := releaseOrigWriter()
 				s.mu.Unlock()
 				removeFilesBestEffort(append(evictPaths, newPath, deferredOld, extraDel)...)
-				return StagedEntry{}, ErrNotFound
+				return StagedEntry{}, nil, ErrNotFound
 			}
 			if cur != origExisting {
 				if extraDel := releaseOrigWriter(); extraDel != "" {
@@ -777,7 +838,15 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 		cp := cloneStaged(existing)
 		s.mu.Unlock()
 		removeFilesBestEffort(append(evictPaths, oldToDelete)...)
-		return cp, nil
+		if openFile == nil {
+			f, err := os.OpenFile(cp.LocalPath, os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				s.CloseWriter(cp.ID)
+				return StagedEntry{}, nil, err
+			}
+			openFile = f
+		}
+		return cp, openFile, nil
 	}
 
 	id := newStageID()
@@ -786,9 +855,8 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 	if err != nil {
 		s.mu.Unlock()
 		removeFilesBestEffort(evictPaths...)
-		return StagedEntry{}, err
+		return StagedEntry{}, nil, err
 	}
-	_ = f.Close()
 
 	e := &StagedEntry{
 		ID:           id,
@@ -811,7 +879,7 @@ func (s *StagingStore) CreateOrReplace(parentCID, name, remoteID string, truncat
 	cp := cloneStaged(e)
 	s.mu.Unlock()
 	removeFilesBestEffort(evictPaths...)
-	return cp, nil
+	return cp, f, nil
 }
 
 // BeginLazyCopy 为远端已有文件注册惰性写时复制句柄；若已物化且正被快照/上传引用则先写时复制到新版本路径。

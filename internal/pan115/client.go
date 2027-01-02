@@ -376,18 +376,18 @@ func (c *Client) doRequest(ctx context.Context, method, path string, form url.Va
 	return c.doRequestURL(ctx, method, base+path, form)
 }
 
-func (c *Client) doRequestURL(ctx context.Context, method, fullURL string, form url.Values) (map[string]any, error) {
+func (c *Client) doRawJSON(ctx context.Context, method, fullURL string, form url.Values) (body []byte, cookie string, secrets []string, err error) {
 	c.mu.RLock()
-	cookie := c.cookie
+	cookie = c.cookie
 	ua := c.userAgent
-	secrets := c.secrets
+	secrets = c.secrets
 	c.mu.RUnlock()
 
 	if cookie == "" {
-		return nil, ErrAuthRequired
+		return nil, "", nil, ErrAuthRequired
 	}
 	if err := c.waitRateLimit(ctx); err != nil {
-		return nil, err
+		return nil, "", nil, err
 	}
 
 	var bodyReader io.Reader
@@ -396,7 +396,7 @@ func (c *Client) doRequestURL(ctx context.Context, method, fullURL string, form 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
-		return nil, err
+		return nil, "", nil, err
 	}
 	req.Header.Set("Cookie", cookie)
 	req.Header.Set("User-Agent", ua)
@@ -408,29 +408,58 @@ func (c *Client) doRequestURL(ctx context.Context, method, fullURL string, form 
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", nil, err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	body, err = io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return nil, err
+		return nil, "", nil, err
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		c.recordRateLimit("HTTP 429 请求过于频繁")
-		return nil, ErrRateLimited
+		return nil, "", nil, ErrRateLimited
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		c.setAuthExpiredForCookie(cookie, true)
-		return nil, ErrAuthRequired
+		return nil, "", nil, ErrAuthRequired
 	}
 	if resp.StatusCode == http.StatusForbidden {
-		return nil, ErrAuthRequired
+		return nil, "", nil, ErrAuthRequired
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &httpStatusError{StatusCode: resp.StatusCode}
+		return nil, "", nil, &httpStatusError{StatusCode: resp.StatusCode}
 	}
+	return body, cookie, secrets, nil
+}
 
+func (c *Client) handleAPIError(cookie string, secrets []string, errno int, msg string) error {
+	if msg == "" {
+		msg = "请求失败"
+	}
+	if errno == 99 || errno == 990001 || errno == 401 ||
+		strings.Contains(msg, "请先登录") || strings.Contains(msg, "重新登录") || strings.Contains(msg, "登录超时") {
+		c.setAuthExpiredForCookie(cookie, true)
+		return ErrAuthRequired
+	}
+	if errno == 911 || strings.Contains(msg, "验证") || strings.Contains(msg, "频繁") {
+		c.recordRateLimit(fmt.Sprintf("115 风控/限频 (%d): %s", errno, msg))
+		return ErrRateLimited
+	}
+	for _, s := range secrets {
+		if strings.Contains(msg, s) {
+			msg = "请求失败（敏感信息已隐藏）"
+			break
+		}
+	}
+	return &APIError{Errno: errno, Message: msg}
+}
+
+func (c *Client) doRequestURL(ctx context.Context, method, fullURL string, form url.Values) (map[string]any, error) {
+	body, cookie, secrets, err := c.doRawJSON(ctx, method, fullURL, form)
+	if err != nil {
+		return nil, err
+	}
 	var raw map[string]any
 	if err := decodeJSONUseNumber(body, &raw); err != nil {
 		return nil, fmt.Errorf("解析 115 响应失败: %w", err)
@@ -449,22 +478,7 @@ func (c *Client) doRequestURL(ctx context.Context, method, fullURL string, form 
 		errno = toInt(raw["code"])
 	}
 	msg := firstNonEmpty(asString(raw["error"]), asString(raw["msg"]), asString(raw["message"]), "请求失败")
-	if errno == 99 || errno == 990001 || errno == 401 ||
-		strings.Contains(msg, "请先登录") || strings.Contains(msg, "重新登录") || strings.Contains(msg, "登录超时") {
-		c.setAuthExpiredForCookie(cookie, true)
-		return nil, ErrAuthRequired
-	}
-	if errno == 911 || strings.Contains(msg, "验证") || strings.Contains(msg, "频繁") {
-		c.recordRateLimit(fmt.Sprintf("115 风控/限频 (%d): %s", errno, msg))
-		return nil, ErrRateLimited
-	}
-	for _, s := range secrets {
-		if strings.Contains(msg, s) {
-			msg = "请求失败（敏感信息已隐藏）"
-			break
-		}
-	}
-	return nil, &APIError{Errno: errno, Message: msg}
+	return nil, c.handleAPIError(cookie, secrets, errno, msg)
 }
 
 func (c *Client) getJSON(ctx context.Context, path string) (map[string]any, error) {
@@ -475,8 +489,661 @@ func (c *Client) postForm(ctx context.Context, path string, form url.Values) (ma
 	return c.doRequest(ctx, http.MethodPost, path, form)
 }
 
-func (c *Client) listDirPage(ctx context.Context, q url.Values) (map[string]any, error) {
+type flexString string
+
+func (fs *flexString) UnmarshalJSON(b []byte) error {
+	if len(b) == 0 || (len(b) == 4 && string(b) == "null") {
+		*fs = ""
+		return nil
+	}
+	if b[0] == '"' && b[len(b)-1] == '"' {
+		inner := b[1 : len(b)-1]
+		if bytes.IndexByte(inner, '\\') < 0 {
+			*fs = flexString(inner)
+			return nil
+		}
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*fs = flexString(s)
+		return nil
+	}
+	*fs = flexString(b)
+	return nil
+}
+
+type flexInt64 int64
+
+func (fi *flexInt64) UnmarshalJSON(b []byte) error {
+	if len(b) == 0 || (len(b) == 4 && string(b) == "null") {
+		*fi = 0
+		return nil
+	}
+	if b[0] == '"' && b[len(b)-1] == '"' {
+		b = bytes.TrimSpace(b[1 : len(b)-1])
+	}
+	if len(b) == 0 {
+		*fi = 0
+		return nil
+	}
+	var neg bool
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+	}
+	var v int64
+	ok := i < len(b) && len(b)-i <= 18
+	for ; i < len(b) && ok; i++ {
+		d := b[i] - '0'
+		if d > 9 {
+			ok = false
+			break
+		}
+		v = v*10 + int64(d)
+	}
+	if ok {
+		if neg {
+			v = -v
+		}
+		*fi = flexInt64(v)
+		return nil
+	}
+	if n, err := strconv.ParseInt(string(b), 10, 64); err == nil {
+		*fi = flexInt64(n)
+		return nil
+	}
+	f, _ := strconv.ParseFloat(string(b), 64)
+	*fi = flexInt64(f)
+	return nil
+}
+
+type flexInt int
+
+func (fi *flexInt) UnmarshalJSON(b []byte) error {
+	var v flexInt64
+	if err := v.UnmarshalJSON(b); err != nil {
+		return err
+	}
+	*fi = flexInt(v)
+	return nil
+}
+
+type flexBool bool
+
+func (fb *flexBool) UnmarshalJSON(b []byte) error {
+	if len(b) == 0 {
+		*fb = false
+		return nil
+	}
+	s := string(bytes.Trim(b, `"`))
+	*fb = flexBool(s == "1" || strings.EqualFold(s, "true"))
+	return nil
+}
+
+type rawDirEntry struct {
+	FID  flexString `json:"fid"`
+	CID  flexString `json:"cid"`
+	N    flexString `json:"n"`
+	Name flexString `json:"name"`
+	S    flexInt64  `json:"s"`
+	PC   flexString `json:"pc"`
+	TE   flexInt64  `json:"te"`
+	T    flexInt64  `json:"t"`
+	TP   flexInt64  `json:"tp"`
+}
+
+type filesPageResponse struct {
+	State   flexBool      `json:"state"`
+	Errno   flexInt       `json:"errno"`
+	ErrNo   flexInt       `json:"errNo"`
+	Code    flexInt       `json:"code"`
+	Error   flexString    `json:"error"`
+	Msg     flexString    `json:"msg"`
+	Message flexString    `json:"message"`
+	Count   flexInt64     `json:"count"`
+	Data    []rawDirEntry `json:"data"`
+}
+
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONStringRaw(b []byte, i int) (raw []byte, next int, escaped bool, ok bool) {
+	if i >= len(b) || b[i] != '"' {
+		return nil, i, false, false
+	}
+	i++
+	start := i
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			return b[start:i], i + 1, escaped, true
+		}
+		if c == '\\' {
+			escaped = true
+			i += 2
+			continue
+		}
+		i++
+	}
+	return nil, i, false, false
+}
+
+func decodeJSONStringFast(b []byte, i int) (string, int, bool) {
+	raw, next, escaped, ok := scanJSONStringRaw(b, i)
+	if !ok {
+		return "", i, false
+	}
+	if !escaped {
+		return string(raw), next, true
+	}
+	var s string
+	if err := json.Unmarshal(b[i:next], &s); err != nil {
+		return "", i, false
+	}
+	return s, next, true
+}
+
+func parseFastInt64Bytes(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+	}
+	if i >= len(b) || len(b)-i > 18 {
+		return 0, false
+	}
+	var v int64
+	for ; i < len(b); i++ {
+		d := b[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		v = v*10 + int64(d)
+	}
+	if neg {
+		v = -v
+	}
+	return v, true
+}
+
+func skipJSONValue(b []byte, i int) (int, bool) {
+	i = skipJSONWS(b, i)
+	if i >= len(b) {
+		return i, false
+	}
+	switch b[i] {
+	case '"':
+		_, next, _, ok := scanJSONStringRaw(b, i)
+		return next, ok
+	case '{', '[':
+		depth := 0
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				_, next, _, ok := scanJSONStringRaw(b, i)
+				if !ok {
+					return i, false
+				}
+				i = next
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return i, false
+	default:
+		for i < len(b) {
+			switch b[i] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				return i, true
+			}
+			i++
+		}
+		return i, true
+	}
+}
+
+func readJSONFlexString(b []byte, i int) (string, int, bool) {
+	i = skipJSONWS(b, i)
+	if i >= len(b) {
+		return "", i, false
+	}
+	if b[i] == '"' {
+		return decodeJSONStringFast(b, i)
+	}
+	if b[i] == 'n' && i+4 <= len(b) && string(b[i:i+4]) == "null" {
+		return "", i + 4, true
+	}
+	next, ok := skipJSONValue(b, i)
+	if !ok {
+		return "", i, false
+	}
+	return string(b[i:next]), next, true
+}
+
+func readJSONFlexInt64(b []byte, i int) (int64, int, bool) {
+	i = skipJSONWS(b, i)
+	if i >= len(b) {
+		return 0, i, false
+	}
+	if b[i] == '"' {
+		raw, next, escaped, ok := scanJSONStringRaw(b, i)
+		if !ok || escaped {
+			return 0, i, false
+		}
+		if v, fastOK := parseFastInt64Bytes(bytes.TrimSpace(raw)); fastOK {
+			return v, next, true
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		if err == nil {
+			return n, next, true
+		}
+		f, _ := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
+		return int64(f), next, true
+	}
+	if b[i] == 'n' && i+4 <= len(b) && string(b[i:i+4]) == "null" {
+		return 0, i + 4, true
+	}
+	next, ok := skipJSONValue(b, i)
+	if !ok {
+		return 0, i, false
+	}
+	raw := b[i:next]
+	if v, fastOK := parseFastInt64Bytes(raw); fastOK {
+		return v, next, true
+	}
+	n, err := strconv.ParseInt(string(raw), 10, 64)
+	if err == nil {
+		return n, next, true
+	}
+	f, _ := strconv.ParseFloat(string(raw), 64)
+	return int64(f), next, true
+}
+
+func readJSONFlexBytes(b []byte, i int) (raw []byte, next int, ok bool) {
+	i = skipJSONWS(b, i)
+	if i >= len(b) {
+		return nil, i, false
+	}
+	if b[i] == '"' {
+		inner, end, escaped, sOK := scanJSONStringRaw(b, i)
+		if !sOK {
+			return nil, i, false
+		}
+		if !escaped {
+			return inner, end, true
+		}
+		var s string
+		if err := json.Unmarshal(b[i:end], &s); err != nil {
+			return nil, i, false
+		}
+		return []byte(s), end, true
+	}
+	if b[i] == 'n' && i+4 <= len(b) && string(b[i:i+4]) == "null" {
+		return nil, i + 4, true
+	}
+	end, vOK := skipJSONValue(b, i)
+	if !vOK {
+		return nil, i, false
+	}
+	return b[i:end], end, true
+}
+
+func trimSpaceBytes(b []byte) []byte {
+	start := 0
+	for start < len(b) {
+		switch b[start] {
+		case ' ', '\t', '\r', '\n':
+			start++
+		default:
+			goto trimRight
+		}
+	}
+trimRight:
+	end := len(b)
+	for end > start {
+		switch b[end-1] {
+		case ' ', '\t', '\r', '\n':
+			end--
+		default:
+			return b[start:end]
+		}
+	}
+	return b[start:end]
+}
+
+type fastPendingEntry struct {
+	idOff   uint16
+	idLen   uint16
+	nameOff uint16
+	nameLen uint16
+	pcOff   uint16
+	pcLen   uint16
+	size    int64
+	modTime time.Time
+	isDir   bool
+}
+
+// parseFilesEntriesFast 单遍零反射解析 /files 成功响应，遇到非标准结构或错误页时返回 ok=false 回退标准 json.Unmarshal。
+// 使用有界 4 KiB 栈上字符串 slab 批量合并字符串分配（最多 128 条/批），在保持内存有界（P4）的前提下大幅削减分配次数。
+func parseFilesEntriesFast(body []byte) (stateOK bool, count int64, rawCount int, entries []Entry, ok bool) {
+	i := skipJSONWS(body, 0)
+	if i >= len(body) || body[i] != '{' {
+		return false, 0, 0, nil, false
+	}
+	i++
+	sawState := false
+	for {
+		i = skipJSONWS(body, i)
+		if i >= len(body) {
+			return false, 0, 0, nil, false
+		}
+		if body[i] == '}' {
+			if !sawState || !stateOK || skipJSONWS(body, i+1) != len(body) {
+				return false, 0, 0, nil, false
+			}
+			return true, count, rawCount, entries, true
+		}
+		key, next, keyEsc, kOK := scanJSONStringRaw(body, i)
+		if !kOK || keyEsc {
+			return false, 0, 0, nil, false
+		}
+		i = skipJSONWS(body, next)
+		if i >= len(body) || body[i] != ':' {
+			return false, 0, 0, nil, false
+		}
+		i = skipJSONWS(body, i+1)
+
+		switch string(key) {
+		case "state":
+			sawState = true
+			vEnd, vOK := skipJSONValue(body, i)
+			if !vOK {
+				return false, 0, 0, nil, false
+			}
+			raw := bytes.Trim(body[i:vEnd], `"`)
+			stateOK = string(raw) == "1" || strings.EqualFold(string(raw), "true")
+			if !stateOK {
+				return false, 0, 0, nil, false
+			}
+			i = vEnd
+		case "count":
+			v, vNext, vOK := readJSONFlexInt64(body, i)
+			if !vOK {
+				return false, 0, 0, nil, false
+			}
+			count = v
+			i = vNext
+		case "data":
+			if i >= len(body) || body[i] != '[' {
+				if i+4 <= len(body) && string(body[i:i+4]) == "null" {
+					i += 4
+					break
+				}
+				return false, 0, 0, nil, false
+			}
+			i++
+			if entries == nil {
+				est := int(count)
+				if est <= 0 || est > 16384 {
+					est = len(body) / 100
+					if est < 64 {
+						est = 64
+					} else if est > 16384 {
+						est = 16384
+					}
+				}
+				entries = make([]Entry, 0, est)
+			}
+			var slab [4096]byte
+			slabLen := 0
+			var pending [128]fastPendingEntry
+			pendingN := 0
+			flushSlab := func() {
+				if pendingN == 0 {
+					return
+				}
+				s := string(slab[:slabLen])
+				for j := 0; j < pendingN; j++ {
+					p := &pending[j]
+					entries = append(entries, Entry{
+						ID:       s[p.idOff : p.idOff+p.idLen],
+						Name:     s[p.nameOff : p.nameOff+p.nameLen],
+						Size:     p.size,
+						IsDir:    p.isDir,
+						PickCode: s[p.pcOff : p.pcOff+p.pcLen],
+						ModTime:  p.modTime,
+					})
+				}
+				slabLen = 0
+				pendingN = 0
+			}
+			for {
+				i = skipJSONWS(body, i)
+				if i >= len(body) {
+					return false, 0, 0, nil, false
+				}
+				if body[i] == ']' {
+					flushSlab()
+					i++
+					break
+				}
+				if body[i] != '{' {
+					return false, 0, 0, nil, false
+				}
+				i++
+				rawCount++
+				var fidB, cidB, nNameB, altNameB, pcB []byte
+				var size, te, tVal, tp int64
+				for {
+					i = skipJSONWS(body, i)
+					if i >= len(body) {
+						return false, 0, 0, nil, false
+					}
+					if body[i] == '}' {
+						i++
+						break
+					}
+					fk, fNext, fkEsc, fkOK := scanJSONStringRaw(body, i)
+					if !fkOK || fkEsc {
+						return false, 0, 0, nil, false
+					}
+					i = skipJSONWS(body, fNext)
+					if i >= len(body) || body[i] != ':' {
+						return false, 0, 0, nil, false
+					}
+					i++
+					switch len(fk) {
+					case 1:
+						switch fk[0] {
+						case 'n':
+							nNameB, i, fkOK = readJSONFlexBytes(body, i)
+						case 's':
+							size, i, fkOK = readJSONFlexInt64(body, i)
+						case 't':
+							tVal, i, fkOK = readJSONFlexInt64(body, i)
+						default:
+							i, fkOK = skipJSONValue(body, i)
+						}
+					case 2:
+						switch string(fk) {
+						case "pc":
+							pcB, i, fkOK = readJSONFlexBytes(body, i)
+						case "te":
+							te, i, fkOK = readJSONFlexInt64(body, i)
+						case "tp":
+							tp, i, fkOK = readJSONFlexInt64(body, i)
+						default:
+							i, fkOK = skipJSONValue(body, i)
+						}
+					case 3:
+						switch string(fk) {
+						case "fid":
+							fidB, i, fkOK = readJSONFlexBytes(body, i)
+						case "cid":
+							cidB, i, fkOK = readJSONFlexBytes(body, i)
+						default:
+							i, fkOK = skipJSONValue(body, i)
+						}
+					case 4:
+						if string(fk) == "name" {
+							altNameB, i, fkOK = readJSONFlexBytes(body, i)
+						} else {
+							i, fkOK = skipJSONValue(body, i)
+						}
+					default:
+						i, fkOK = skipJSONValue(body, i)
+					}
+					if !fkOK {
+						return false, 0, 0, nil, false
+					}
+					i = skipJSONWS(body, i)
+					if i < len(body) && body[i] == ',' {
+						i++
+					}
+				}
+				isDir := len(fidB) == 0
+				idB := fidB
+				if isDir {
+					idB = cidB
+				}
+				nameB := nNameB
+				if len(trimSpaceBytes(nameB)) == 0 {
+					nameB = altNameB
+				}
+				if len(idB) > 0 && len(nameB) > 0 &&
+					bytes.IndexByte(nameB, '/') < 0 && bytes.IndexByte(nameB, '\\') < 0 &&
+					!(len(nameB) == 1 && nameB[0] == '.') &&
+					!(len(nameB) == 2 && nameB[0] == '.' && nameB[1] == '.') {
+					modTS := te
+					if modTS == 0 {
+						modTS = tVal
+					}
+					if modTS == 0 {
+						modTS = tp
+					}
+					modTime := time.Unix(0, 0)
+					if modTS > 0 {
+						modTime = time.Unix(modTS, 0)
+					}
+					need := len(idB) + len(nameB) + len(pcB)
+					if need > len(slab) {
+						flushSlab()
+						entries = append(entries, Entry{
+							ID:       string(idB),
+							Name:     string(nameB),
+							Size:     size,
+							IsDir:    isDir,
+							PickCode: string(pcB),
+							ModTime:  modTime,
+						})
+					} else {
+						if pendingN == len(pending) || slabLen+need > len(slab) {
+							flushSlab()
+						}
+						p := &pending[pendingN]
+						p.idOff = uint16(slabLen)
+						p.idLen = uint16(len(idB))
+						slabLen += copy(slab[slabLen:], idB)
+						p.nameOff = uint16(slabLen)
+						p.nameLen = uint16(len(nameB))
+						slabLen += copy(slab[slabLen:], nameB)
+						p.pcOff = uint16(slabLen)
+						p.pcLen = uint16(len(pcB))
+						slabLen += copy(slab[slabLen:], pcB)
+						p.size = size
+						p.modTime = modTime
+						p.isDir = isDir
+						pendingN++
+					}
+				}
+				i = skipJSONWS(body, i)
+				if i < len(body) && body[i] == ',' {
+					i++
+				}
+			}
+		default:
+			var vOK bool
+			i, vOK = skipJSONValue(body, i)
+			if !vOK {
+				return false, 0, 0, nil, false
+			}
+		}
+		i = skipJSONWS(body, i)
+		if i < len(body) && body[i] == ',' {
+			i++
+		}
+	}
+}
+
+type parsedFilesPage struct {
+	count    int64
+	rawCount int
+	entries  []Entry
+}
+
+func (c *Client) doFilesPage(ctx context.Context, fullURL string) (parsedFilesPage, error) {
+	body, cookie, secrets, err := c.doRawJSON(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return parsedFilesPage{}, err
+	}
+	if stateOK, count, rawCount, entries, ok := parseFilesEntriesFast(body); ok && stateOK {
+		c.recordSuccess()
+		c.setAuthExpiredForCookie(cookie, false)
+		return parsedFilesPage{
+			count:    count,
+			rawCount: rawCount,
+			entries:  entries,
+		}, nil
+	}
+	var page filesPageResponse
+	if err := json.Unmarshal(body, &page); err != nil {
+		return parsedFilesPage{}, fmt.Errorf("解析 115 响应失败: %w", err)
+	}
+	if bool(page.State) {
+		c.recordSuccess()
+		c.setAuthExpiredForCookie(cookie, false)
+		return parsedFilesPage{
+			count:    int64(page.Count),
+			rawCount: len(page.Data),
+			entries:  convertDirEntries(page.Data),
+		}, nil
+	}
+	errno := int(page.Errno)
+	if errno == 0 {
+		errno = int(page.ErrNo)
+	}
+	if errno == 0 {
+		errno = int(page.Code)
+	}
+	msg := firstNonEmpty(string(page.Error), string(page.Msg), string(page.Message), "请求失败")
+	return parsedFilesPage{}, c.handleAPIError(cookie, secrets, errno, msg)
+}
+
+func (c *Client) listDirPageTyped(ctx context.Context, q url.Values) (parsedFilesPage, error) {
 	c.mu.RLock()
+	base := c.baseURL
 	fallback := c.listFallback
 	prefer := c.preferFallback
 	c.mu.RUnlock()
@@ -485,7 +1152,7 @@ func (c *Client) listDirPage(ctx context.Context, q url.Values) (map[string]any,
 	triedFallback := false
 	if prefer && fallback != "" {
 		triedFallback = true
-		res, err := c.doRequestURL(ctx, http.MethodGet, fallback+"/natsort/files.php?"+encoded, nil)
+		res, err := c.doFilesPage(ctx, fallback+"/natsort/files.php?"+encoded)
 		if err == nil || errors.Is(err, ErrAuthRequired) || errors.Is(err, ErrRateLimited) {
 			return res, err
 		}
@@ -495,14 +1162,14 @@ func (c *Client) listDirPage(ctx context.Context, q url.Values) (map[string]any,
 		c.mu.Unlock()
 	}
 
-	res, err := c.getJSON(ctx, "/files?"+encoded)
+	res, err := c.doFilesPage(ctx, base+"/files?"+encoded)
 	if err == nil {
 		return res, nil
 	}
 	var statusErr *httpStatusError
 	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusMethodNotAllowed {
 		if fallback != "" && !triedFallback {
-			fbRes, fbErr := c.doRequestURL(ctx, http.MethodGet, fallback+"/natsort/files.php?"+encoded, nil)
+			fbRes, fbErr := c.doFilesPage(ctx, fallback+"/natsort/files.php?"+encoded)
 			if fbErr == nil {
 				c.mu.Lock()
 				c.preferFallback = true
@@ -513,47 +1180,47 @@ func (c *Client) listDirPage(ctx context.Context, q url.Values) (map[string]any,
 				c.mu.Lock()
 				c.preferFallback = true
 				c.mu.Unlock()
-				return nil, fbErr
+				return parsedFilesPage{}, fbErr
 			}
 			var fbStatus *httpStatusError
 			if errors.As(fbErr, &fbStatus) && fbStatus.StatusCode == http.StatusMethodNotAllowed {
 				c.recordRateLimit("HTTP 405 触发 115 安全拦截")
-				return nil, ErrRateLimited
+				return parsedFilesPage{}, ErrRateLimited
 			}
-			return nil, fbErr
+			return parsedFilesPage{}, fbErr
 		}
 		c.recordRateLimit("HTTP 405 触发 115 安全拦截")
-		return nil, ErrRateLimited
+		return parsedFilesPage{}, ErrRateLimited
 	}
-	return nil, err
+	return parsedFilesPage{}, err
 }
 
-func parseDirEntries(data []any) []Entry {
+func convertDirEntries(data []rawDirEntry) []Entry {
 	out := make([]Entry, 0, len(data))
-	for _, item := range data {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		fid := asString(m["fid"])
+	for i := range data {
+		m := &data[i]
+		fid := string(m.FID)
 		isDir := fid == ""
 		id := fid
 		if isDir {
-			id = asString(m["cid"])
+			id = string(m.CID)
 		}
-		name := firstNonEmpty(asString(m["n"]), asString(m["name"]))
+		name := string(m.N)
+		if strings.TrimSpace(name) == "" {
+			name = string(m.Name)
+		}
 		if id == "" || name == "" {
 			continue
 		}
 		if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
 			continue
 		}
-		modTS := toInt64(m["te"])
+		modTS := int64(m.TE)
 		if modTS == 0 {
-			modTS = toInt64(m["t"])
+			modTS = int64(m.T)
 		}
 		if modTS == 0 {
-			modTS = toInt64(m["tp"])
+			modTS = int64(m.TP)
 		}
 		var modTime time.Time
 		if modTS > 0 {
@@ -564,9 +1231,9 @@ func parseDirEntries(data []any) []Entry {
 		out = append(out, Entry{
 			ID:       id,
 			Name:     name,
-			Size:     toInt64(m["s"]),
+			Size:     int64(m.S),
 			IsDir:    isDir,
-			PickCode: asString(m["pc"]),
+			PickCode: string(m.PC),
 			ModTime:  modTime,
 		})
 	}
@@ -594,12 +1261,11 @@ func (c *Client) ListDirRecent(ctx context.Context, cid string, limit int) ([]En
 		"fc_mix":           {"0"},
 		"format":           {"json"},
 	}
-	res, err := c.listDirPage(ctx, q)
+	res, err := c.listDirPageTyped(ctx, q)
 	if err != nil {
 		return nil, err
 	}
-	data, _ := res["data"].([]any)
-	return parseDirEntries(data), nil
+	return res.entries, nil
 }
 
 // ListDir 完整列出文件夹 cid 下的所有条目（自动分页，遇到 webapi 405 WAF 自动切换至 aps.115.com/natsort/files.php）。
@@ -623,15 +1289,16 @@ func (c *Client) ListDir(ctx context.Context, cid string) ([]Entry, error) {
 			"fc_mix":           {"0"},
 			"format":           {"json"},
 		}
-		res, err := c.listDirPage(ctx, q)
+		res, err := c.listDirPageTyped(ctx, q)
 		if err != nil {
 			return nil, err
 		}
-		data, _ := res["data"].([]any)
-		all = append(all, parseDirEntries(data)...)
-		offset += len(data)
-		total := toInt64(res["count"])
-		if len(data) < dirPageSize || (total > 0 && int64(offset) >= total) {
+		if len(all) == 0 && (res.rawCount < dirPageSize || (res.count > 0 && int64(offset+res.rawCount) >= res.count)) {
+			return res.entries, nil
+		}
+		all = append(all, res.entries...)
+		offset += res.rawCount
+		if res.rawCount < dirPageSize || (res.count > 0 && int64(offset) >= res.count) {
 			return all, nil
 		}
 	}

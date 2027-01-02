@@ -325,6 +325,7 @@ func (q *Queue) enqueueInternal(stagedID string, gen uint64, parentCID, fileName
 			q.dispatch(id)
 		})
 	}
+	snapshot := *t
 	q.mu.Unlock()
 
 	if prevTimer != nil {
@@ -336,7 +337,7 @@ func (q *Queue) enqueueInternal(stagedID string, gen uint64, parentCID, fileName
 	if wait == 0 {
 		q.dispatch(id)
 	}
-	return *t
+	return snapshot
 }
 
 func isActiveState(st TaskState) bool {

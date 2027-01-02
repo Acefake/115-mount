@@ -94,9 +94,49 @@ func matchWildcardRunes(p, s []rune) bool {
 	return pi == len(p)
 }
 
-// encodeDirEntry 按指定 MS-FSCC FileInformationClass 编码单条目录项（NextEntryOffset 留 0 由调用方回填）。
-func encodeDirEntry(infoClass uint8, e provider.Entry, readOnly bool) ([]byte, bool) {
-	nameUTF16 := encodeUTF16LE(e.Name)
+// appendDirEntry 按 MS-FSCC FileInformationClass 将单条目录项直接追加到 dst（零中间切片分配）。
+func appendDirEntry(dst []byte, infoClass uint8, e provider.Entry, readOnly bool) ([]byte, bool) {
+	var fixedLen int
+	switch infoClass {
+	case fileNamesInformation: // 12
+		fixedLen = 12
+	case fileDirectoryInformation: // 1
+		fixedLen = 64
+	case fileFullDirectoryInformation: // 2
+		fixedLen = 68
+	case fileBothDirectoryInformation: // 3
+		fixedLen = 94
+	case fileIdFullDirectoryInfo: // 38
+		fixedLen = 80
+	case fileIdBothDirectoryInfo: // 37
+		fixedLen = 104
+	default:
+		return dst, false
+	}
+
+	start := len(dst)
+	if cap(dst)-start < fixedLen+len(e.Name)*2 {
+		grow := fixedLen + len(e.Name)*2
+		if grow < 256 {
+			grow = 256
+		}
+		grown := make([]byte, start, start+grow)
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = dst[:start+fixedLen]
+	b := dst[start : start+fixedLen]
+	clear(b)
+
+	dst = appendUTF16LE(dst, e.Name)
+	nameLen := uint32(len(dst) - start - fixedLen)
+	b = dst[start : start+fixedLen]
+
+	if infoClass == fileNamesInformation {
+		binary.LittleEndian.PutUint32(b[8:12], nameLen)
+		return dst, true
+	}
+
 	ft := timeToFiletime(e.ModTime)
 	attrs := entryAttributes(e, readOnly)
 	var eof, alloc uint64
@@ -104,89 +144,31 @@ func encodeDirEntry(infoClass uint8, e provider.Entry, readOnly bool) ([]byte, b
 		eof = uint64(e.Size)
 		alloc = allocationSize(e.Size)
 	}
-	fileIdx := stableFileIndex(e.ID + ":" + e.Name)
+	binary.LittleEndian.PutUint64(b[8:16], ft)
+	binary.LittleEndian.PutUint64(b[16:24], ft)
+	binary.LittleEndian.PutUint64(b[24:32], ft)
+	binary.LittleEndian.PutUint64(b[32:40], ft)
+	binary.LittleEndian.PutUint64(b[40:48], eof)
+	binary.LittleEndian.PutUint64(b[48:56], alloc)
+	binary.LittleEndian.PutUint32(b[56:60], attrs)
+	binary.LittleEndian.PutUint32(b[60:64], nameLen)
 
 	switch infoClass {
-	case fileNamesInformation: // 12
-		b := make([]byte, 12+len(nameUTF16))
-		binary.LittleEndian.PutUint32(b[8:12], uint32(len(nameUTF16)))
-		copy(b[12:], nameUTF16)
-		return b, true
+	case fileIdFullDirectoryInfo:
+		binary.LittleEndian.PutUint64(b[72:80], stableFileIndexPair(e.ID, e.Name))
+	case fileIdBothDirectoryInfo:
+		binary.LittleEndian.PutUint64(b[96:104], stableFileIndexPair(e.ID, e.Name))
+	}
+	return dst, true
+}
 
-	case fileDirectoryInformation: // 1
-		b := make([]byte, 64+len(nameUTF16))
-		binary.LittleEndian.PutUint64(b[8:16], ft)
-		binary.LittleEndian.PutUint64(b[16:24], ft)
-		binary.LittleEndian.PutUint64(b[24:32], ft)
-		binary.LittleEndian.PutUint64(b[32:40], ft)
-		binary.LittleEndian.PutUint64(b[40:48], eof)
-		binary.LittleEndian.PutUint64(b[48:56], alloc)
-		binary.LittleEndian.PutUint32(b[56:60], attrs)
-		binary.LittleEndian.PutUint32(b[60:64], uint32(len(nameUTF16)))
-		copy(b[64:], nameUTF16)
-		return b, true
-
-	case fileFullDirectoryInformation: // 2
-		b := make([]byte, 68+len(nameUTF16))
-		binary.LittleEndian.PutUint64(b[8:16], ft)
-		binary.LittleEndian.PutUint64(b[16:24], ft)
-		binary.LittleEndian.PutUint64(b[24:32], ft)
-		binary.LittleEndian.PutUint64(b[32:40], ft)
-		binary.LittleEndian.PutUint64(b[40:48], eof)
-		binary.LittleEndian.PutUint64(b[48:56], alloc)
-		binary.LittleEndian.PutUint32(b[56:60], attrs)
-		binary.LittleEndian.PutUint32(b[60:64], uint32(len(nameUTF16)))
-		// EaSize [64:68] = 0
-		copy(b[68:], nameUTF16)
-		return b, true
-
-	case fileBothDirectoryInformation: // 3
-		b := make([]byte, 94+len(nameUTF16))
-		binary.LittleEndian.PutUint64(b[8:16], ft)
-		binary.LittleEndian.PutUint64(b[16:24], ft)
-		binary.LittleEndian.PutUint64(b[24:32], ft)
-		binary.LittleEndian.PutUint64(b[32:40], ft)
-		binary.LittleEndian.PutUint64(b[40:48], eof)
-		binary.LittleEndian.PutUint64(b[48:56], alloc)
-		binary.LittleEndian.PutUint32(b[56:60], attrs)
-		binary.LittleEndian.PutUint32(b[60:64], uint32(len(nameUTF16)))
-		// EaSize [64:68] = 0, ShortNameLength [68]=0, Reserved [69]=0, ShortName [70:94]=0
-		copy(b[94:], nameUTF16)
-		return b, true
-
-	case fileIdFullDirectoryInfo: // 38
-		b := make([]byte, 80+len(nameUTF16))
-		binary.LittleEndian.PutUint64(b[8:16], ft)
-		binary.LittleEndian.PutUint64(b[16:24], ft)
-		binary.LittleEndian.PutUint64(b[24:32], ft)
-		binary.LittleEndian.PutUint64(b[32:40], ft)
-		binary.LittleEndian.PutUint64(b[40:48], eof)
-		binary.LittleEndian.PutUint64(b[48:56], alloc)
-		binary.LittleEndian.PutUint32(b[56:60], attrs)
-		binary.LittleEndian.PutUint32(b[60:64], uint32(len(nameUTF16)))
-		// EaSize [64:68]=0, Reserved [68:72]=0
-		binary.LittleEndian.PutUint64(b[72:80], fileIdx)
-		copy(b[80:], nameUTF16)
-		return b, true
-
-	case fileIdBothDirectoryInfo: // 37
-		b := make([]byte, 104+len(nameUTF16))
-		binary.LittleEndian.PutUint64(b[8:16], ft)
-		binary.LittleEndian.PutUint64(b[16:24], ft)
-		binary.LittleEndian.PutUint64(b[24:32], ft)
-		binary.LittleEndian.PutUint64(b[32:40], ft)
-		binary.LittleEndian.PutUint64(b[40:48], eof)
-		binary.LittleEndian.PutUint64(b[48:56], alloc)
-		binary.LittleEndian.PutUint32(b[56:60], attrs)
-		binary.LittleEndian.PutUint32(b[60:64], uint32(len(nameUTF16)))
-		// EaSize [64:68]=0, ShortNameLength [68]=0, Reserved1 [69]=0, ShortName [70:94]=0, Reserved2 [94:96]=0
-		binary.LittleEndian.PutUint64(b[96:104], fileIdx)
-		copy(b[104:], nameUTF16)
-		return b, true
-
-	default:
+// encodeDirEntry 按指定 MS-FSCC FileInformationClass 编码单条目录项（NextEntryOffset 留 0 由调用方回填）。
+func encodeDirEntry(infoClass uint8, e provider.Entry, readOnly bool) ([]byte, bool) {
+	rec, ok := appendDirEntry(make([]byte, 0, 128+len(e.Name)*2), infoClass, e, readOnly)
+	if !ok {
 		return nil, false
 	}
+	return rec, true
 }
 
 func encodeFileBasicInfo(e provider.Entry, readOnly bool) []byte {
@@ -217,7 +199,7 @@ func encodeFileStandardInfo(e provider.Entry, deletePending bool) []byte {
 }
 
 func encodeFileInfo(infoClass uint8, smbPath string, e provider.Entry, deletePending, readOnly bool) ([]byte, uint32) {
-	fileIdx := stableFileIndex(e.ID + ":" + smbPath)
+	fileIdx := stableFileIndexPair(e.ID, smbPath)
 	switch infoClass {
 	case fileBasicInformation: // 4
 		return encodeFileBasicInfo(e, readOnly), statusSuccess

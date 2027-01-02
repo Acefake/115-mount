@@ -3,6 +3,7 @@ package smbserver
 import (
 	"bytes"
 	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
@@ -12,8 +13,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/md4"
 )
@@ -41,13 +44,43 @@ var (
 	oidNTLMSSP = []byte{0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a}
 )
 
-func encodeUTF16LE(s string) []byte {
-	runes := utf16.Encode([]rune(s))
-	out := make([]byte, len(runes)*2)
-	for i, r := range runes {
-		binary.LittleEndian.PutUint16(out[i*2:], r)
+// appendUTF16LE 将 s 编码为 UTF-16LE 并直接追加至 dst（纯 ASCII 走零分配快路径）。
+func appendUTF16LE(dst []byte, s string) []byte {
+	isASCII := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			isASCII = false
+			break
+		}
 	}
-	return out
+	if isASCII {
+		start := len(dst)
+		need := len(s) * 2
+		if cap(dst)-start < need {
+			grown := make([]byte, start, start+need)
+			copy(grown, dst)
+			dst = grown
+		}
+		dst = dst[:start+need]
+		for i := 0; i < len(s); i++ {
+			dst[start+i*2] = s[i]
+			dst[start+i*2+1] = 0
+		}
+		return dst
+	}
+	for _, r := range s {
+		if r < 0x10000 {
+			dst = append(dst, byte(r), byte(r>>8))
+		} else {
+			r1, r2 := utf16.EncodeRune(r)
+			dst = append(dst, byte(r1), byte(r1>>8), byte(r2), byte(r2>>8))
+		}
+	}
+	return dst
+}
+
+func encodeUTF16LE(s string) []byte {
+	return appendUTF16LE(make([]byte, 0, len(s)*2), s)
 }
 
 func decodeUTF16LE(b []byte) string {
@@ -368,33 +401,101 @@ func deriveSMB300SigningKey(sessionKey []byte) []byte {
 	return mac.Sum(nil)[:16]
 }
 
-// aesCMAC 计算 RFC 4493 AES-128-CMAC（16 字节标签），用于 SMB 3.x 报文签名。
-func aesCMAC(key, msg []byte) []byte {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return make([]byte, 16)
+type cbcIVSetter interface {
+	SetIV([]byte)
+}
+
+type cmacWorker struct {
+	enc   cipher.BlockMode
+	setIV cbcIVSetter
+	iv    [16]byte
+	last  [16]byte
+	y     [16]byte
+	tag   [16]byte
+}
+
+var cmacScratchPool = sync.Pool{
+	New: func() any {
+		return new([4096]byte)
+	},
+}
+
+// smbSigner 缓存会话级 AES 扩展密钥、CMAC 子密钥 K1/K2 及可复用 CBC worker 池（多协程并发安全）。
+type smbSigner struct {
+	dialect  uint16
+	key      []byte
+	block    cipher.Block
+	k1       [16]byte
+	k2       [16]byte
+	cmacPool sync.Pool
+}
+
+func genCMACSubkey(in [16]byte) [16]byte {
+	var out [16]byte
+	var carry byte
+	for i := 15; i >= 0; i-- {
+		out[i] = (in[i] << 1) | carry
+		carry = in[i] >> 7
 	}
+	if in[0]&0x80 != 0 {
+		out[15] ^= 0x87
+	}
+	return out
+}
+
+func newSMBSigner(dialect uint16, signingKey []byte) *smbSigner {
+	if len(signingKey) == 0 {
+		return nil
+	}
+	keyCopy := append([]byte(nil), signingKey...)
+	s := &smbSigner{
+		dialect: dialect,
+		key:     keyCopy,
+	}
+	if dialect >= dialectSMB300 {
+		if blk, err := aes.NewCipher(keyCopy); err == nil {
+			var zero, L [16]byte
+			blk.Encrypt(L[:], zero[:])
+			s.block = blk
+			s.k1 = genCMACSubkey(L)
+			s.k2 = genCMACSubkey(s.k1)
+			s.cmacPool = sync.Pool{
+				New: func() any {
+					enc := cipher.NewCBCEncrypter(blk, zeroSig16[:])
+					setIV, _ := enc.(cbcIVSetter)
+					return &cmacWorker{
+						enc:   enc,
+						setIV: setIV,
+					}
+				},
+			}
+		}
+	}
+	return s
+}
+
+var zeroSig16 [16]byte
+
+func feedCMACBlocks(enc cipher.BlockMode, scratch []byte, iv *[16]byte, src []byte) {
 	const bs = 16
-	var zero [bs]byte
-	var L [bs]byte
-	block.Encrypt(L[:], zero[:])
-
-	genSubkey := func(in [bs]byte) [bs]byte {
-		var out [bs]byte
-		var carry byte
-		for i := bs - 1; i >= 0; i-- {
-			out[i] = (in[i] << 1) | carry
-			carry = in[i] >> 7
+	for len(src) > 0 {
+		chunk := len(src)
+		if chunk > len(scratch) {
+			chunk = len(scratch)
 		}
-		if in[0]&0x80 != 0 {
-			out[bs-1] ^= 0x87
-		}
-		return out
+		enc.CryptBlocks(scratch[:chunk], src[:chunk])
+		copy(iv[:], scratch[chunk-bs:chunk])
+		src = src[chunk:]
 	}
+}
 
-	k1 := genSubkey(L)
-	k2 := genSubkey(k1)
-
+// cmac 复用池化 cmacWorker（CBC BlockMode）并通过全局 cmacScratchPool 分批调用硬件 AES-NI 汇编；
+// zeroSigField=true 时原地将 [48:64] 视为全 0，彻底消除签名校验时的整包拷贝与热路径堆分配。
+func (s *smbSigner) cmac(msg []byte, zeroSigField bool) [16]byte {
+	const bs = 16
+	if s.block == nil {
+		return [bs]byte{}
+	}
 	n := (len(msg) + bs - 1) / bs
 	complete := len(msg) > 0 && len(msg)%bs == 0
 	if n == 0 {
@@ -402,35 +503,111 @@ func aesCMAC(key, msg []byte) []byte {
 		complete = false
 	}
 
-	var last [bs]byte
-	if complete {
-		copy(last[:], msg[(n-1)*bs:])
-		for i := 0; i < bs; i++ {
-			last[i] ^= k1[i]
+	w := s.cmacPool.Get().(*cmacWorker)
+	w.iv = [bs]byte{}
+	fullBytes := (n - 1) * bs
+	if fullBytes > 0 {
+		enc := w.enc
+		if w.setIV != nil {
+			w.setIV.SetIV(zeroSig16[:])
+		} else {
+			enc = cipher.NewCBCEncrypter(s.block, w.iv[:])
 		}
-	} else {
-		rem := msg[(n-1)*bs:]
-		copy(last[:], rem)
-		last[len(rem)] = 0x80
-		for i := 0; i < bs; i++ {
-			last[i] ^= k2[i]
+		scratchPtr := cmacScratchPool.Get().(*[4096]byte)
+		if zeroSigField && fullBytes >= 64 {
+			feedCMACBlocks(enc, scratchPtr[:], &w.iv, msg[0:48])
+			feedCMACBlocks(enc, scratchPtr[:], &w.iv, zeroSig16[:])
+			if fullBytes > 64 {
+				feedCMACBlocks(enc, scratchPtr[:], &w.iv, msg[64:fullBytes])
+			}
+		} else {
+			feedCMACBlocks(enc, scratchPtr[:], &w.iv, msg[:fullBytes])
 		}
+		cmacScratchPool.Put(scratchPtr)
 	}
 
-	var x [bs]byte
-	var y [bs]byte
-	for i := 0; i < n-1; i++ {
-		off := i * bs
-		for j := 0; j < bs; j++ {
-			y[j] = x[j] ^ msg[off+j]
+	w.last = [bs]byte{}
+	lastOff := fullBytes
+	if complete {
+		if !(zeroSigField && lastOff == 48) {
+			copy(w.last[:], msg[lastOff:])
 		}
-		block.Encrypt(x[:], y[:])
+		for i := 0; i < bs; i++ {
+			w.last[i] ^= s.k1[i]
+		}
+	} else {
+		rem := msg[lastOff:]
+		copy(w.last[:], rem)
+		if zeroSigField && lastOff < 64 && lastOff+len(rem) > 48 {
+			for idx := 48; idx < 64 && idx-lastOff < len(rem); idx++ {
+				if idx >= lastOff {
+					w.last[idx-lastOff] = 0
+				}
+			}
+		}
+		w.last[len(rem)] = 0x80
+		for i := 0; i < bs; i++ {
+			w.last[i] ^= s.k2[i]
+		}
 	}
-	for j := 0; j < bs; j++ {
-		y[j] = x[j] ^ last[j]
+	x0 := binary.LittleEndian.Uint64(w.iv[0:8]) ^ binary.LittleEndian.Uint64(w.last[0:8])
+	x1 := binary.LittleEndian.Uint64(w.iv[8:16]) ^ binary.LittleEndian.Uint64(w.last[8:16])
+	binary.LittleEndian.PutUint64(w.y[0:8], x0)
+	binary.LittleEndian.PutUint64(w.y[8:16], x1)
+	s.block.Encrypt(w.tag[:], w.y[:])
+	out := w.tag
+	s.cmacPool.Put(w)
+	return out
+}
+
+func (s *smbSigner) compute(msg []byte, zeroSigField bool) [16]byte {
+	if s.dialect >= dialectSMB300 {
+		return s.cmac(msg, zeroSigField)
 	}
-	var tag [bs]byte
-	block.Encrypt(tag[:], y[:])
+	mac := hmac.New(sha256.New, s.key)
+	if zeroSigField && len(msg) >= smb2HeaderSize {
+		_, _ = mac.Write(msg[0:48])
+		_, _ = mac.Write(zeroSig16[:])
+		_, _ = mac.Write(msg[64:])
+	} else {
+		_, _ = mac.Write(msg)
+	}
+	var out [16]byte
+	var full [32]byte
+	mac.Sum(full[:0])
+	copy(out[:], full[:16])
+	return out
+}
+
+func (s *smbSigner) sign(msg []byte) {
+	if s == nil || len(msg) < smb2HeaderSize {
+		return
+	}
+	flags := binary.LittleEndian.Uint32(msg[16:20])
+	flags |= smb2FlagSigned
+	binary.LittleEndian.PutUint32(msg[16:20], flags)
+	copy(msg[48:64], zeroSig16[:])
+	sig := s.compute(msg, false)
+	copy(msg[48:64], sig[:])
+}
+
+func (s *smbSigner) verify(msg []byte) bool {
+	if s == nil || len(msg) < smb2HeaderSize {
+		return false
+	}
+	var orig [16]byte
+	copy(orig[:], msg[48:64])
+	expected := s.compute(msg, true)
+	return subtle.ConstantTimeCompare(orig[:], expected[:]) == 1
+}
+
+// aesCMAC 计算 RFC 4493 AES-128-CMAC（16 字节标签），用于 SMB 3.x 报文签名。
+func aesCMAC(key, msg []byte) []byte {
+	s := newSMBSigner(dialectSMB311, key)
+	if s == nil || s.block == nil {
+		return make([]byte, 16)
+	}
+	tag := s.cmac(msg, false)
 	return tag[:]
 }
 
@@ -439,37 +616,22 @@ func signSMB2Message(dialect uint16, signingKey []byte, msg []byte) {
 	if len(msg) < smb2HeaderSize || len(signingKey) == 0 {
 		return
 	}
-	flags := binary.LittleEndian.Uint32(msg[16:20])
-	flags |= smb2FlagSigned
-	binary.LittleEndian.PutUint32(msg[16:20], flags)
-	for i := 48; i < 64; i++ {
-		msg[i] = 0
-	}
-	sig := computeSMB2Signature(dialect, signingKey, msg)
-	copy(msg[48:64], sig)
+	newSMBSigner(dialect, signingKey).sign(msg)
 }
 
 func computeSMB2Signature(dialect uint16, signingKey []byte, msg []byte) []byte {
-	if dialect >= dialectSMB300 {
-		return aesCMAC(signingKey, msg)
+	s := newSMBSigner(dialect, signingKey)
+	if s == nil {
+		return make([]byte, 16)
 	}
-	mac := hmac.New(sha256.New, signingKey)
-	_, _ = mac.Write(msg)
-	return mac.Sum(nil)[:16]
+	sig := s.compute(msg, false)
+	return sig[:]
 }
 
-// verifySMB2Signature 校验入站 SMB2/SMB3 报文的签名字段。
+// verifySMB2Signature 校验入站 SMB2/SMB3 报文的签名字段（零拷贝原地跳过 [48:64]）。
 func verifySMB2Signature(dialect uint16, signingKey []byte, msg []byte) bool {
 	if len(msg) < smb2HeaderSize || len(signingKey) == 0 {
 		return false
 	}
-	var orig [16]byte
-	copy(orig[:], msg[48:64])
-	tmp := make([]byte, len(msg))
-	copy(tmp, msg)
-	for i := 48; i < 64; i++ {
-		tmp[i] = 0
-	}
-	expected := computeSMB2Signature(dialect, signingKey, tmp)
-	return subtle.ConstantTimeCompare(orig[:], expected) == 1
+	return newSMBSigner(dialect, signingKey).verify(msg)
 }

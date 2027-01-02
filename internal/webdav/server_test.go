@@ -416,3 +416,28 @@ func TestWebDAVServer_GetReturnsErrorInsteadOfEmpty206WhenCDN403(t *testing.T) {
 		}
 	}
 }
+
+func TestWebDAV_AppendHTTPTimeMatchesStdlib(t *testing.T) {
+	tzPos := time.FixedZone("UTC+8", 8*3600)
+	tzNeg := time.FixedZone("UTC-7", -7*3600)
+	samples := []time.Time{
+		time.Unix(0, 0),
+		time.Date(2024, time.February, 29, 23, 59, 59, 0, time.UTC),
+		time.Date(2023, time.January, 1, 0, 0, 0, 0, tzPos),
+		time.Date(2025, time.December, 31, 9, 5, 4, 0, tzNeg),
+	}
+	// 覆盖全部 12 个月与 7 个星期以及单位数日期/时间
+	for m := time.January; m <= time.December; m++ {
+		samples = append(samples, time.Date(2026, m, int(m), int(m)-1, int(m)*2, int(m)*3, 0, time.UTC))
+	}
+	for d := 1; d <= 7; d++ {
+		samples = append(samples, time.Date(2026, time.June, d, 7, 8, 9, 0, time.UTC))
+	}
+	for _, ts := range samples {
+		got := string(appendHTTPTime(nil, ts))
+		want := ts.UTC().Format(http.TimeFormat)
+		if got != want {
+			t.Fatalf("appendHTTPTime(%v) = %q, want %q", ts, got, want)
+		}
+	}
+}

@@ -455,37 +455,214 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, rel string) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-type multistatus struct {
-	XMLName   xml.Name      `xml:"D:multistatus"`
-	Xmlns     string        `xml:"xmlns:D,attr"`
-	Responses []davResponse `xml:"D:response"`
-}
-
-type davResponse struct {
-	Href     string      `xml:"D:href"`
-	Propstat davPropstat `xml:"D:propstat"`
-}
-
-type davPropstat struct {
-	Prop   davProp `xml:"D:prop"`
-	Status string  `xml:"D:status"`
-}
-
-type davProp struct {
-	DisplayName   string          `xml:"D:displayname"`
-	ResourceType  davResourceType `xml:"D:resourcetype"`
-	ContentLength *int64          `xml:"D:getcontentlength,omitempty"`
-	ContentType   string          `xml:"D:getcontenttype,omitempty"`
-	LastModified  string          `xml:"D:getlastmodified,omitempty"`
-}
-
-type davResourceType struct {
-	Collection *struct{} `xml:"D:collection,omitempty"`
-}
-
 // isOSProbePath 复用 vfs.IsOSProbePath 统一短路 OS 虚拟探测文件。
 func isOSProbePath(rel string) bool {
 	return vfs.IsOSProbePath(rel)
+}
+
+const (
+	davChunkCap = 64 << 10
+	davFlushAt  = 56 << 10
+)
+
+var davChunkPool = sync.Pool{
+	New: func() any {
+		return new([davChunkCap]byte)
+	},
+}
+
+var (
+	httpWeekdays = [7]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+	httpMonths   = [13]string{"", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+)
+
+type httpTimeCache struct {
+	unixSec int64
+	valid   bool
+	buf     [29]byte
+}
+
+func appendHTTPTime(dst []byte, t time.Time) []byte {
+	u := t.UTC()
+	year, month, day := u.Date()
+	if year < 0 || year > 9999 {
+		return u.AppendFormat(dst, http.TimeFormat)
+	}
+	hour, min, sec := u.Clock()
+	wd := u.Weekday()
+	wk := httpWeekdays[wd]
+	mon := httpMonths[month]
+	return append(dst,
+		wk[0], wk[1], wk[2], ',', ' ',
+		byte('0'+day/10), byte('0'+day%10), ' ',
+		mon[0], mon[1], mon[2], ' ',
+		byte('0'+year/1000), byte('0'+(year/100)%10), byte('0'+(year/10)%10), byte('0'+year%10), ' ',
+		byte('0'+hour/10), byte('0'+hour%10), ':',
+		byte('0'+min/10), byte('0'+min%10), ':',
+		byte('0'+sec/10), byte('0'+sec%10), ' ',
+		'G', 'M', 'T',
+	)
+}
+
+var davMIMETable = map[string]string{
+	".mkv":  "video/x-matroska",
+	".mp4":  "video/mp4",
+	".mov":  "video/quicktime",
+	".avi":  "video/x-msvideo",
+	".ts":   "video/mp2t",
+	".m2ts": "video/mp2t",
+	".webm": "video/webm",
+	".flv":  "video/x-flv",
+	".wmv":  "video/x-ms-wmv",
+	".iso":  "application/octet-stream",
+	".flac": "audio/flac",
+	".mp3":  "audio/mpeg",
+	".wav":  "audio/wav",
+	".m4a":  "audio/mp4",
+	".aac":  "audio/aac",
+	".ogg":  "audio/ogg",
+	".opus": "audio/opus",
+	".srt":  "application/x-subrip",
+	".ass":  "text/plain; charset=utf-8",
+	".nfo":  "text/plain; charset=utf-8",
+	".txt":  "text/plain; charset=utf-8",
+	".json": "application/json",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".png":  "image/png",
+	".webp": "image/webp",
+	".pdf":  "application/pdf",
+	".zip":  "application/zip",
+}
+
+func fastMIMEType(name string) string {
+	dot := strings.LastIndexByte(name, '.')
+	if dot < 0 {
+		return "application/octet-stream"
+	}
+	ext := name[dot:]
+	if len(ext) <= 6 {
+		var lower [6]byte
+		for i := 0; i < len(ext); i++ {
+			c := ext[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			lower[i] = c
+		}
+		if ct, ok := davMIMETable[string(lower[:len(ext)])]; ok {
+			return ct
+		}
+	}
+	if ct := mime.TypeByExtension(ext); ct != "" {
+		return ct
+	}
+	return "application/octet-stream"
+}
+
+func appendXMLEscaped(dst []byte, s string) []byte {
+	last := 0
+	for i := 0; i < len(s); i++ {
+		var esc string
+		switch s[i] {
+		case '&':
+			esc = "&amp;"
+		case '<':
+			esc = "&lt;"
+		case '>':
+			esc = "&gt;"
+		case '"':
+			esc = "&#34;"
+		case '\'':
+			esc = "&#39;"
+		default:
+			continue
+		}
+		if i > last {
+			dst = append(dst, s[last:i]...)
+		}
+		dst = append(dst, esc...)
+		last = i + 1
+	}
+	if last < len(s) {
+		dst = append(dst, s[last:]...)
+	}
+	return dst
+}
+
+func shouldEscapePathSeg(c byte) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return false
+	}
+	switch c {
+	case '-', '_', '.', '~', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '@':
+		return false
+	}
+	return true
+}
+
+func appendDAVSegmentEscaped(dst []byte, seg string) []byte {
+	needEsc := false
+	for i := 0; i < len(seg); i++ {
+		if shouldEscapePathSeg(seg[i]) {
+			needEsc = true
+			break
+		}
+	}
+	if !needEsc {
+		return appendXMLEscaped(dst, seg)
+	}
+	// 对齐 url.PathEscape 后再 XML 转义（仅 & ' 等少量字符需转 XML）。
+	return appendXMLEscaped(dst, url.PathEscape(seg))
+}
+
+func appendDAVEntryResponse(dst []byte, hrefPrefix, seg string, entry provider.Entry, isSelf bool, tc *httpTimeCache) []byte {
+	dst = append(dst, "<D:response><D:href>"...)
+	dst = appendXMLEscaped(dst, hrefPrefix)
+	if !isSelf {
+		dst = appendDAVSegmentEscaped(dst, seg)
+		if entry.IsDir {
+			dst = append(dst, '/')
+		}
+	}
+	dst = append(dst, "</D:href><D:propstat><D:prop><D:displayname>"...)
+	display := entry.Name
+	if display == "" {
+		display = "115"
+	}
+	dst = appendXMLEscaped(dst, display)
+	dst = append(dst, "</D:displayname><D:resourcetype>"...)
+	if entry.IsDir {
+		dst = append(dst, "<D:collection/>"...)
+	}
+	dst = append(dst, "</D:resourcetype>"...)
+	if !entry.IsDir {
+		dst = append(dst, "<D:getcontentlength>"...)
+		dst = strconv.AppendInt(dst, entry.Size, 10)
+		dst = append(dst, "</D:getcontentlength><D:getcontenttype>"...)
+		dst = appendXMLEscaped(dst, fastMIMEType(entry.Name))
+		dst = append(dst, "</D:getcontenttype>"...)
+	}
+	mod := entry.ModTime
+	if mod.IsZero() {
+		mod = time.Unix(0, 0)
+	}
+	dst = append(dst, "<D:getlastmodified>"...)
+	sec := mod.Unix()
+	if !tc.valid || tc.unixSec != sec {
+		formatted := appendHTTPTime(tc.buf[:0], mod)
+		if len(formatted) == len(tc.buf) {
+			tc.unixSec = sec
+			tc.valid = true
+			dst = append(dst, tc.buf[:]...)
+		} else {
+			dst = append(dst, formatted...)
+		}
+	} else {
+		dst = append(dst, tc.buf[:]...)
+	}
+	dst = append(dst, "</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"...)
+	return dst
 }
 
 func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, rel string) {
@@ -505,69 +682,42 @@ func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, rel stri
 		depth = "1"
 	}
 
-	resps := []davResponse{s.entryResponse(node.Path, node.Entry)}
+	var children []provider.Entry
 	if node.Entry.IsDir && depth != "0" {
-		children, err := s.fs.ListNode(ctx, node)
+		children, err = s.fs.ListNode(ctx, node)
 		if err != nil {
 			s.writeErr(w, err)
 			return
 		}
-		for _, child := range children {
-			childPath := path.Join(node.Path, child.Name)
-			resps = append(resps, s.entryResponse(childPath, child))
-		}
 	}
 
-	ms := multistatus{
-		Xmlns:     "DAV:",
-		Responses: resps,
+	selfHref := s.prefix + encodeDAVPath(node.Path)
+	if node.Entry.IsDir && !strings.HasSuffix(selfHref, "/") {
+		selfHref += "/"
 	}
-	payload, err := xml.MarshalIndent(ms, "", "  ")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
+
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	w.WriteHeader(http.StatusMultiStatus)
-	_, _ = w.Write([]byte(xml.Header))
-	_, _ = w.Write(payload)
-}
 
-func (s *Server) entryResponse(rel string, entry provider.Entry) davResponse {
-	href := s.prefix + encodeDAVPath(rel)
-	if entry.IsDir && !strings.HasSuffix(href, "/") {
-		href += "/"
-	}
-	display := entry.Name
-	if display == "" {
-		display = "115"
-	}
-	mod := entry.ModTime
-	if mod.IsZero() {
-		mod = time.Unix(0, 0)
-	}
-	prop := davProp{
-		DisplayName:  display,
-		LastModified: mod.UTC().Format(http.TimeFormat),
-	}
-	if entry.IsDir {
-		prop.ResourceType.Collection = &struct{}{}
-	} else {
-		sz := entry.Size
-		prop.ContentLength = &sz
-		if ct := mime.TypeByExtension(path.Ext(entry.Name)); ct != "" {
-			prop.ContentType = ct
-		} else {
-			prop.ContentType = "application/octet-stream"
+	chunk := davChunkPool.Get().(*[davChunkCap]byte)
+	defer davChunkPool.Put(chunk)
+	out := chunk[:0]
+	var tc httpTimeCache
+
+	out = append(out, xml.Header...)
+	out = append(out, `<D:multistatus xmlns:D="DAV:">`...)
+	out = appendDAVEntryResponse(out, selfHref, "", node.Entry, true, &tc)
+	for i := range children {
+		out = appendDAVEntryResponse(out, selfHref, children[i].Name, children[i], false, &tc)
+		if len(out) >= davFlushAt {
+			if _, err := w.Write(out); err != nil {
+				return
+			}
+			out = chunk[:0]
 		}
 	}
-	return davResponse{
-		Href: href,
-		Propstat: davPropstat{
-			Prop:   prop,
-			Status: "HTTP/1.1 200 OK",
-		},
-	}
+	out = append(out, "</D:multistatus>"...)
+	_, _ = w.Write(out)
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, rel string) {

@@ -120,19 +120,39 @@ func (f *FS) API() provider.Provider {
 	return f.api
 }
 
+type dirViewProvider interface {
+	ListDirView(ctx context.Context, cid string) ([]provider.Entry, error)
+}
+
 // IsOSProbeName 识别 Windows/macOS 资源管理器频繁探测的虚拟元数据文件，
 // 在 FUSE / SMB / WebDAV 三层统一短路，避免在冷启动或异常时反复穿透到 115 接口。
 func IsOSProbeName(name string) bool {
-	base := strings.ToLower(strings.TrimSpace(name))
-	if base == "" {
+	start, end := 0, len(name)
+	for start < end && (name[start] == ' ' || name[start] == '\t' || name[start] == '\r' || name[start] == '\n') {
+		start++
+	}
+	for end > start && (name[end-1] == ' ' || name[end-1] == '\t' || name[end-1] == '\r' || name[end-1] == '\n') {
+		end--
+	}
+	if start >= end {
 		return false
 	}
-	if strings.HasPrefix(base, "._") {
-		return true
-	}
-	switch base {
-	case "desktop.ini", "autorun.inf", "thumbs.db", ".ds_store", ".spotlight-v100", ".trashes", ".fseventsd":
-		return true
+	base := name[start:end]
+	switch base[0] {
+	case '.':
+		if len(base) >= 2 && base[1] == '_' {
+			return true
+		}
+		return strings.EqualFold(base, ".ds_store") ||
+			strings.EqualFold(base, ".spotlight-v100") ||
+			strings.EqualFold(base, ".trashes") ||
+			strings.EqualFold(base, ".fseventsd")
+	case 'd', 'D':
+		return strings.EqualFold(base, "desktop.ini")
+	case 'a', 'A':
+		return strings.EqualFold(base, "autorun.inf")
+	case 't', 'T':
+		return strings.EqualFold(base, "thumbs.db")
 	default:
 		return false
 	}
@@ -147,10 +167,38 @@ func IsOSProbePath(rawPath string) bool {
 	return IsOSProbeName(path.Base(clean))
 }
 
+func isAlreadyCleanPath(p string) bool {
+	if len(p) == 0 || p[0] != '/' {
+		return false
+	}
+	if len(p) == 1 {
+		return true
+	}
+	if p[len(p)-1] == '/' {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c == '\\' {
+			return false
+		}
+		if c == '/' && i+1 < len(p) {
+			next := p[i+1]
+			if next == '/' || next == '.' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // CleanPath 规范化路径为以 / 开头的 POSIX 路径。
 func CleanPath(p string) string {
 	if p == "" {
 		return "/"
+	}
+	if isAlreadyCleanPath(p) {
+		return p
 	}
 	p = strings.ReplaceAll(p, `\`, "/")
 	if !strings.HasPrefix(p, "/") {
@@ -177,26 +225,33 @@ func (f *FS) Resolve(ctx context.Context, rawPath string) (Node, error) {
 		}, nil
 	}
 
-	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	rest := clean[1:]
 	currentCID := rootCID
 	var parentCID string
 	var found provider.Entry
+	st := f.Staging()
 
-	for i, seg := range parts {
-		isLast := i == len(parts)-1
+	for {
+		slash := strings.IndexByte(rest, '/')
+		var seg string
+		isLast := slash < 0
 		if isLast {
-			if st := f.Staging(); st != nil {
-				if se, ok := st.Lookup(currentCID, seg); ok {
-					if se.Deleted {
-						return Node{}, ErrNotFound
-					}
-					if se.Materialized {
-						return Node{
-							Path:      clean,
-							ParentCID: currentCID,
-							Entry:     se.ToProviderEntry(),
-						}, nil
-					}
+			seg = rest
+		} else {
+			seg = rest[:slash]
+			rest = rest[slash+1:]
+		}
+		if isLast && st != nil {
+			if se, ok := st.Lookup(currentCID, seg); ok {
+				if se.Deleted {
+					return Node{}, ErrNotFound
+				}
+				if se.Materialized {
+					return Node{
+						Path:      clean,
+						ParentCID: currentCID,
+						Entry:     se.ToProviderEntry(),
+					}, nil
 				}
 			}
 		}
@@ -210,12 +265,13 @@ func (f *FS) Resolve(ctx context.Context, rawPath string) (Node, error) {
 			return Node{}, ErrNotFound
 		}
 		parentCID = currentCID
-		if !isLast {
-			if !found.IsDir {
-				return Node{}, ErrNotFound
-			}
-			currentCID = found.ID
+		if isLast {
+			break
 		}
+		if !found.IsDir {
+			return Node{}, ErrNotFound
+		}
+		currentCID = found.ID
 	}
 
 	return Node{
@@ -234,12 +290,18 @@ func (f *FS) List(ctx context.Context, rawPath string) ([]provider.Entry, error)
 	return f.ListNode(ctx, node)
 }
 
-// ListNode 直接列出已解析目录节点的子节点，避免调用方重复 Resolve。
+// ListNode 直接列出已解析目录节点的子节点，避免调用方重复 Resolve；无本地暂存覆盖时走零拷贝视图。
 func (f *FS) ListNode(ctx context.Context, node Node) ([]provider.Entry, error) {
 	if !node.Entry.IsDir {
 		return nil, errors.New("目标不是文件夹")
 	}
-	entries, err := f.api.ListDir(ctx, node.Entry.ID)
+	var entries []provider.Entry
+	var err error
+	if vp, ok := f.api.(dirViewProvider); ok {
+		entries, err = vp.ListDirView(ctx, node.Entry.ID)
+	} else {
+		entries, err = f.api.ListDir(ctx, node.Entry.ID)
+	}
 	if err != nil {
 		return nil, err
 	}

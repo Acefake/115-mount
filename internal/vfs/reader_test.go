@@ -267,3 +267,198 @@ func TestChunkCache_Retries115CDNPMT403(t *testing.T) {
 		t.Fatalf("expected 3 blob attempts (2x pmt 403 + 1 ok), got %d", blobCalls.Load())
 	}
 }
+
+func TestChunkCache_ProgressiveTTFRAndMidStreamResume(t *testing.T) {
+	const fileSize = 512 << 10
+	const step = 64 << 10
+	payload := make([]byte, fileSize)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) & 0xff)
+	}
+
+	releaseTail := make(chan struct{})
+	var blobCalls atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files/download":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state":    true,
+				"file_url": srvURL + "/blob",
+			})
+		case "/blob":
+			n := blobCalls.Add(1)
+			var start, end int64
+			_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+			if end >= fileSize {
+				end = fileSize - 1
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, fileSize))
+			w.WriteHeader(http.StatusPartialContent)
+			flusher, _ := w.(http.Flusher)
+			if n == 1 {
+				_, _ = w.Write(payload[start : start+step])
+				if flusher != nil {
+					flusher.Flush()
+				}
+				<-releaseTail
+				_, _ = w.Write(payload[start+step : start+2*step])
+				if flusher != nil {
+					flusher.Flush()
+				}
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				return
+			}
+			if start != 2*step {
+				t.Errorf("expected mid-stream resume from %d, got %d", 2*step, start)
+			}
+			_, _ = w.Write(payload[start : end+1])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srvURL = srv.URL
+	defer srv.Close()
+
+	raw := pan115.NewClient("UID=1", 0)
+	raw.SetBaseURL(srv.URL)
+	cc := pan115.NewCachedClient(raw, time.Minute, time.Hour)
+	defer cc.Close()
+	disk := NewDiskCache(t.TempDir(), 4<<20)
+	cache := NewChunkCache(cc, raw.StreamClient(), disk, fileSize, 8<<20, 0)
+	defer cache.Close()
+
+	first := make([]byte, step)
+	n, err := cache.ReadAt(context.Background(), "pc-stream", fileSize, first, 0)
+	if err != nil || n != step || !bytes.Equal(first, payload[:step]) {
+		close(releaseTail)
+		t.Fatalf("progressive first-packet read failed: n=%d err=%v", n, err)
+	}
+	close(releaseTail)
+
+	rest := make([]byte, fileSize-step)
+	n, err = cache.ReadAt(context.Background(), "pc-stream", fileSize, rest, step)
+	if err != nil || n != len(rest) || !bytes.Equal(rest, payload[step:]) {
+		t.Fatalf("mid-stream resumed read failed: n=%d err=%v", n, err)
+	}
+	if blobCalls.Load() != 2 {
+		t.Fatalf("expected 1 initial + 1 resume HTTP request, got %d", blobCalls.Load())
+	}
+	if cache.Stats().Chunks != 1 {
+		t.Fatalf("expected completed resumed chunk cached in L1")
+	}
+}
+
+func TestChunkCache_TruncatedResumeRejected(t *testing.T) {
+	const fileSize = 256 << 10
+	const step = 64 << 10
+	payload := bytes.Repeat([]byte("Z"), fileSize)
+	var blobCalls atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files/download":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state":    true,
+				"file_url": srvURL + "/blob",
+			})
+		case "/blob":
+			n := blobCalls.Add(1)
+			if n == 1 {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", fileSize-1, fileSize))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[:step])
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		}
+	}))
+	srvURL = srv.URL
+	defer srv.Close()
+
+	raw := pan115.NewClient("UID=1", 0)
+	raw.SetBaseURL(srv.URL)
+	cc := pan115.NewCachedClient(raw, time.Minute, time.Hour)
+	defer cc.Close()
+	disk := NewDiskCache(t.TempDir(), 4<<20)
+	cache := NewChunkCache(cc, raw.StreamClient(), disk, fileSize, 8<<20, 0)
+	defer cache.Close()
+
+	buf := make([]byte, 128<<10)
+	if _, err := cache.ReadAt(context.Background(), "pc-bad-resume", fileSize, buf, 0); err == nil {
+		t.Fatalf("expected error on misaligned 200 resume response")
+	}
+	if cache.Stats().Chunks != 0 {
+		t.Fatalf("corrupted partial chunk must not enter L1")
+	}
+}
+
+func TestChunkCache_HighConcurrencyRaceAndChunkPool(t *testing.T) {
+	const fileSize = 512 << 10
+	const chunkSize = 64 << 10
+	payload := make([]byte, fileSize)
+	for i := range payload {
+		payload[i] = byte(i * 13)
+	}
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/files/download" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state":    true,
+				"file_url": srvURL + "/blob",
+			})
+			return
+		}
+		var start, end int64
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		if end >= fileSize {
+			end = fileSize - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, fileSize))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	srvURL = srv.URL
+	defer srv.Close()
+
+	raw := pan115.NewClient("UID=1", 0)
+	raw.SetBaseURL(srv.URL)
+	cc := pan115.NewCachedClient(raw, time.Minute, time.Hour)
+	defer cc.Close()
+	disk := NewDiskCache(t.TempDir(), 256<<10)
+	cache := NewChunkCache(cc, raw.StreamClient(), disk, chunkSize, 8<<20, 2)
+	defer cache.Close()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			buf := make([]byte, 32<<10)
+			for i := 0; i < 40; i++ {
+				pc := fmt.Sprintf("pc-conc-%d", (id+i)%4)
+				off := int64(((i * 32) % (fileSize / 1024)) << 10)
+				n, err := cache.ReadAt(context.Background(), pc, fileSize, buf, off)
+				if err != nil {
+					t.Errorf("ReadAt failed: %v", err)
+					return
+				}
+				if !bytes.Equal(buf[:n], payload[off:off+int64(n)]) {
+					t.Errorf("data corruption at %s off=%d", pc, off)
+					return
+				}
+				if i%10 == 0 {
+					_ = cache.Stats()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+

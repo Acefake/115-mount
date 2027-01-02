@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"log"
 	"os"
@@ -510,15 +509,24 @@ func (f *fuseFS) staging() *vfs.StagingStore {
 }
 
 func fuseStableIno(entry provider.Entry) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(entry.ID))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(entry.Name))
-	v := h.Sum64()
-	if v == 0 {
+	const (
+		offset64 uint64 = 14695981039346656037
+		prime64  uint64 = 1099511628211
+	)
+	h := offset64
+	for i := 0; i < len(entry.ID); i++ {
+		h ^= uint64(entry.ID[i])
+		h *= prime64
+	}
+	h *= prime64 // 等价于写入分隔字节 0x00
+	for i := 0; i < len(entry.Name); i++ {
+		h ^= uint64(entry.Name[i])
+		h *= prime64
+	}
+	if h == 0 {
 		return 1
 	}
-	return v
+	return h
 }
 
 func (f *fuseFS) fillStat(stat *fuse.Stat_t, entry provider.Entry) {
@@ -1039,16 +1047,11 @@ func (f *fuseFS) Create(p string, flags int, _ uint32) (int, uint64) {
 			remoteID = existing.Entry.ID
 		}
 	}
-	se, err := st.CreateOrReplace(parent.Entry.ID, fileName, remoteID, true)
+	se, fp, err := st.CreateOrReplaceOpen(parent.Entry.ID, fileName, remoteID, true)
 	if err != nil {
 		if errors.Is(err, vfs.ErrStagingFull) {
 			return -fuse.ENOSPC, ^uint64(0)
 		}
-		return -fuse.EIO, ^uint64(0)
-	}
-	fp, err := os.OpenFile(se.LocalPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
-	if err != nil {
-		st.CloseWriter(se.ID)
 		return -fuse.EIO, ^uint64(0)
 	}
 	return 0, f.allocHandle(&openHandle{
@@ -1099,13 +1102,13 @@ func (f *fuseFS) Write(_ string, buff []byte, ofst int64, fh uint64) int {
 	h.mu.Lock()
 	// 若并发句柄触发了 CoW 截断切换到新版本路径，自动重绑 h.file 防止写入旧孤儿文件（P1）。
 	if st := f.staging(); st != nil && h.stagedID != "" {
-		if cur, ok := st.GetByID(h.stagedID); ok && cur.LocalPath != "" && cur.LocalPath != h.localPath {
-			if nf, oErr := os.OpenFile(cur.LocalPath, os.O_CREATE|os.O_RDWR, 0o600); oErr == nil {
+		if curPath, ok := st.LocalPathByID(h.stagedID); ok && curPath != "" && curPath != h.localPath {
+			if nf, oErr := os.OpenFile(curPath, os.O_CREATE|os.O_RDWR, 0o600); oErr == nil {
 				if h.file != nil {
 					_ = h.file.Close()
 				}
 				h.file = nf
-				h.localPath = cur.LocalPath
+				h.localPath = curPath
 			}
 		}
 	}

@@ -2,7 +2,6 @@ package smbserver
 
 import (
 	"encoding/binary"
-	"hash/fnv"
 	"time"
 )
 
@@ -168,7 +167,7 @@ func parseSMB2Header(b []byte) (smb2Header, bool) {
 	}, true
 }
 
-func buildSMB2Response(req smb2Header, status uint32, sessionID uint64, treeID uint32, body []byte) []byte {
+func writeSMB2ResponseHeader(dst []byte, req smb2Header, status uint32, sessionID uint64, treeID uint32) {
 	credits := req.CreditRequest
 	if credits < req.CreditCharge {
 		credits = req.CreditCharge
@@ -182,18 +181,22 @@ func buildSMB2Response(req smb2Header, status uint32, sessionID uint64, treeID u
 	if credits > 512 {
 		credits = 512
 	}
+	clear(dst[:smb2HeaderSize])
+	copy(dst[0:4], smb2ProtocolID)
+	binary.LittleEndian.PutUint16(dst[4:6], smb2HeaderSize)
+	binary.LittleEndian.PutUint16(dst[6:8], req.CreditCharge)
+	binary.LittleEndian.PutUint32(dst[8:12], status)
+	binary.LittleEndian.PutUint16(dst[12:14], req.Command)
+	binary.LittleEndian.PutUint16(dst[14:16], credits)
+	binary.LittleEndian.PutUint32(dst[16:20], smb2FlagServerToRedir)
+	binary.LittleEndian.PutUint64(dst[24:32], req.MessageID)
+	binary.LittleEndian.PutUint32(dst[36:40], treeID)
+	binary.LittleEndian.PutUint64(dst[40:48], sessionID)
+}
 
+func buildSMB2Response(req smb2Header, status uint32, sessionID uint64, treeID uint32, body []byte) []byte {
 	msg := make([]byte, smb2HeaderSize+len(body))
-	copy(msg[0:4], smb2ProtocolID)
-	binary.LittleEndian.PutUint16(msg[4:6], smb2HeaderSize)
-	binary.LittleEndian.PutUint16(msg[6:8], req.CreditCharge)
-	binary.LittleEndian.PutUint32(msg[8:12], status)
-	binary.LittleEndian.PutUint16(msg[12:14], req.Command)
-	binary.LittleEndian.PutUint16(msg[14:16], credits)
-	binary.LittleEndian.PutUint32(msg[16:20], smb2FlagServerToRedir)
-	binary.LittleEndian.PutUint64(msg[24:32], req.MessageID)
-	binary.LittleEndian.PutUint32(msg[36:40], treeID)
-	binary.LittleEndian.PutUint64(msg[40:48], sessionID)
+	writeSMB2ResponseHeader(msg, req, status, sessionID, treeID)
 	copy(msg[smb2HeaderSize:], body)
 	return msg
 }
@@ -250,14 +253,40 @@ func filetimeToTime(ft uint64) time.Time {
 	return time.Unix(ns100/10000000, (ns100%10000000)*100)
 }
 
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
 func stableFileIndex(id string) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(id))
-	v := h.Sum64()
-	if v == 0 {
+	h := fnvOffset64
+	for i := 0; i < len(id); i++ {
+		h ^= uint64(id[i])
+		h *= fnvPrime64
+	}
+	if h == 0 {
 		return 1
 	}
-	return v
+	return h
+}
+
+// stableFileIndexPair 等价于 stableFileIndex(a + ":" + b)，零字符串拼接与堆分配。
+func stableFileIndexPair(a, b string) uint64 {
+	h := fnvOffset64
+	for i := 0; i < len(a); i++ {
+		h ^= uint64(a[i])
+		h *= fnvPrime64
+	}
+	h ^= ':'
+	h *= fnvPrime64
+	for i := 0; i < len(b); i++ {
+		h ^= uint64(b[i])
+		h *= fnvPrime64
+	}
+	if h == 0 {
+		return 1
+	}
+	return h
 }
 
 func allocationSize(eof int64) uint64 {

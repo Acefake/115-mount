@@ -23,7 +23,7 @@
 ### G3 — 长时间高并发与弱网环境下的极高运行稳定性
 
 - **Metric:** 全量自动化与竞态测试通过率（%）、高并发压测零崩溃率及回收后内存/句柄净增量
-- **Baseline:** 2026-12-31 `go test -count=1 ./...` 12/12 包通过（27 s）；2026-12-30 Windows 启动空闲基线约 50 MB RSS / 473 句柄（`-race` 需在启用 CGO 的 GCC 环境复测）
+- **Baseline:** 2027-01-02 Linux 4 核 Xeon `CGO_ENABLED=1 go test -race -count=1 ./...` 全部包通过（含修复 `internal/upload/queue.go` `enqueueInternal` 数据竞态后的 `internal/upload` 与 `internal/admin`）；2026-12-30 Windows 启动空闲基线约 50 MB RSS / 473 句柄
 - **Target:** `go test -count=1 ./...` 与 `CGO_ENABLED=1 go test -race -count=1 ./...` 100% 通过；8 路并发读 + 批量写连续压测 30 分钟零崩溃、压测结束回收后 RSS 净增 ≤ 64 MB、句柄净增 ≤ 50，在 v0.5.0 前达到
 - **Guardrail:** 弱网（403/429/5xx/断流）自动重试期间不得返回截断数据或无限阻塞（单分片请求超时 ≤ 45 s，遵循 P1）
 - **Method:** 运行 `go test -count=1 ./...` 与 `CGO_ENABLED=1 go test -race -count=1 ./...`，并在实机 30 分钟并发压测前后采集 `Get-Process 115-mount | Select WorkingSet64, HandleCount` 与 `GET /api/status`
@@ -41,7 +41,7 @@
 ### 索引与三级缓存（pan115 / vfs） → serves G1
 
 - **Metric:** 目录 `LookupEntry` 复杂度与热命中率（%）、多流顺序预读命中率（%）
-- **Baseline:** 2026-12-31 `BenchmarkCachedClient_LookupEntry_10kDir` 实测 200.4 ns/op（0.0002 ms）、`BenchmarkChunkCache_ReadAtHot64KB` 实测 13,800 MB/s（0 allocs/op）、`BenchmarkDiskCache_GetHit` 实测 265.9 MB/s；`go test -count=1 ./internal/pan115 ./internal/vfs` 全部通过
+- **Baseline:** 2027-01-02 Linux 4 核 Xeon 实测：`LookupEntry_10kDir` 41.0 ns/op（0 allocs）、`ChunkCache_ReadAtHot64KB` 20,290 MB/s（4 核 71,189 MB/s，约 80% 4 核 memcpy）、`ChunkCache_TTFR_Simulated100Mbps` 9.42 ms、`DiskCache_GetMiss` 39.4 ns（0 allocs）、`DiskCache_GetInto64KB_Parallel` 29,903 MB/s（0 allocs）、`ParseDirEntries_10k` 10.3 ms / 241 allocs；`CGO_ENABLED=1 go test -race -count=1 ./internal/pan115 ./internal/vfs` 全部通过
 - **Target:** 热目录 `LookupEntry` 单次耗时 ≤ 0.1 ms、大视频连续顺序播放 L1/L2 缓存命中率 ≥ 85%，在 v0.5.0 前达到
 - **Guardrail:** 目录缓存 ≤ 2,000 项、直链缓存 ≤ 4,096 项、L2 异步落盘队列 ≤ 64 项（遵循 P4）
 - **Method:** 运行 `go test -run=NONE -bench=. -benchmem ./internal/pan115 ./internal/vfs` 并读取 `GET /api/status` 的 `dir_hits` / `cache` 统计
@@ -57,7 +57,7 @@
 ### 协议接入层（FUSE / SMB3 / WebDAV） → serves G3
 
 - **Metric:** 多协议单测通过率（%）、10 GB+ 大偏移读写兼容性与连接/句柄退出回收率（%）
-- **Baseline:** 2026-12-31 `go test -count=1 ./internal/smbserver ./internal/webdav ./internal/mount` 3/3 包通过（3.5 s / 3.5 s / 2.8 s）
+- **Baseline:** 2027-01-02 Linux 4 核 Xeon 实测：`SMB_ReadLoopback_1MB` 432.9 MB/s、`VerifySMB2Signature_1MB_CachedSigner` 694.0 MB/s（0 allocs）、`SMB_QueryDirectory_10k_Append` 911.3 µs（0 allocs）、`WebDAV_Propfind_10k_Streaming` 2.97 ms（264 B / 8 allocs）；`CGO_ENABLED=1 go test -race -count=1 ./internal/smbserver ./internal/webdav ./internal/mount` 全部通过
 - **Target:** SMB 3.1.1 / FUSE / WebDAV 对 ≥ 10 GB 文件任意 64 位偏移读写 100% 通过，断连或卸载后句柄回收率 = 100%，在 v0.5.0 前达到
 - **Guardrail:** OS 探针文件（`._*`/`.DS_Store`/`desktop.ini` 等）100% 由统一 VFS 层短路拦截、零落盘零入队（遵循 P2、P6）
 - **Method:** 运行 `go test -count=1 ./internal/smbserver ./internal/webdav ./internal/mount` 并对大偏移读取与卸载 `Destroy()` 清理进行回归验证
