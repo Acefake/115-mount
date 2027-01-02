@@ -1624,11 +1624,11 @@ func (f *fuseFS) Rmdir(p string) int {
 	if !target.Entry.IsDir {
 		return -fuse.ENOTDIR
 	}
-	children, err := f.vfs.ListNode(ctx, target)
+	empty, err := f.vfs.IsDirEmptyForRemove(ctx, target)
 	if err != nil {
 		return -fuse.EIO
 	}
-	if len(children) > 0 {
+	if !empty {
 		return -fuse.ENOTEMPTY
 	}
 	if st := f.staging(); st != nil {

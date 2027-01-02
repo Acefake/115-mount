@@ -589,3 +589,54 @@ func TestCachedClient_PlaceholderIDResolutionAndInflightGenGuard(t *testing.T) {
 		t.Fatalf("expected Delete to resolve real fid 7777, got %q", deletedFID)
 	}
 }
+
+// TestCachedClient_DeleteRemovesEntryInPlaceAndSurvivesEventualConsistency 复现“删文件后立即 Rmdir 漏删文件夹”：
+// 115 回收站接口存在最终一致性延迟，Delete 若粗暴清空父目录缓存，紧随其后的 ListDir 会读到旧列表误判非空；
+// 原地摘除已删条目既避免额外 /files 请求，又能让紧随的 Rmdir 立即看到目录已空。
+func TestCachedClient_DeleteRemovesEntryInPlaceAndSurvivesEventualConsistency(t *testing.T) {
+	var listCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files":
+			listCalls.Add(1)
+			// 模拟 115 索引尚未刷新，再次查询仍返回刚删除的文件
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"count": 1,
+				"data": []map[string]any{
+					{"fid": "f-1", "n": "only.txt", "s": 12, "pc": "pc1", "te": 1700000000},
+				},
+			})
+		case "/rb/delete":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	raw := NewClient("UID=1; CID=2", 0)
+	raw.SetBaseURL(srv.URL)
+	cc := NewCachedClient(raw, time.Minute, time.Hour)
+	defer cc.Close()
+
+	entries, err := cc.ListDir(context.Background(), "dir100")
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("initial ListDir failed: len=%d err=%v", len(entries), err)
+	}
+
+	if err := cc.Delete(context.Background(), "dir100", "f-1"); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+
+	after, err := cc.ListDir(context.Background(), "dir100")
+	if err != nil {
+		t.Fatalf("ListDir after Delete failed: %v", err)
+	}
+	if len(after) != 0 {
+		t.Fatalf("expected dir100 to be empty immediately after Delete, got %+v (listCalls=%d)", after, listCalls.Load())
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected Delete to update cached dir in-place without extra /files call, got %d calls", listCalls.Load())
+	}
+}

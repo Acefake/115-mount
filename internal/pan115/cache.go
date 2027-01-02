@@ -862,7 +862,67 @@ func (cc *CachedClient) Move(ctx context.Context, oldParentID, entryID, targetPa
 	return nil
 }
 
-// Delete 将条目移入回收站并精准失效父目录及空间缓存。
+// removeDirEntry 在删除成功后从父目录缓存中 O(1)/原地精准移除该条目（遵循 CoW 不可变快照约束），
+// 避免递归删文件夹时因清空父目录缓存后立即 ListDir 读到 115 最终一致性旧列表而误报 ENOTEMPTY，
+// 同时清理被删条目自身作为目录的子缓存并递增代际阻断在途旧快照回写。
+func (cc *CachedClient) removeDirEntry(parentID, entryID, realID string) {
+	if parentID == "" {
+		parentID = "0"
+	}
+	cGen := cc.client.CookieGen()
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+
+	cc.dirGens[parentID]++
+	if realID != "" && realID != parentID {
+		cc.dirGens[realID]++
+		if sub, ok := cc.dirs[realID]; ok {
+			cc.removeDirItemLocked(sub)
+		}
+	}
+
+	item, ok := cc.dirs[parentID]
+	if !ok || item.cookieGen != cGen {
+		return
+	}
+	if !item.mutated {
+		if item.snap != nil {
+			cc.hotSnap.CompareAndSwap(item.snap, nil)
+			item.snap = nil
+		}
+		item.entries = cloneEntries(item.entries)
+		item.byName = cloneByName(item.byName)
+		item.mutated = true
+	}
+
+	removedAny := false
+	kept := item.entries[:0]
+	for _, e := range item.entries {
+		if e.ID == entryID || (realID != "" && e.ID == realID) {
+			delete(item.byName, e.Name)
+			removedAny = true
+			continue
+		}
+		kept = append(kept, e)
+	}
+	item.entries = kept
+	if removedAny {
+		item.indexByNm = make(map[string]int, len(item.entries))
+		for i, e := range item.entries {
+			item.indexByNm[e.Name] = i
+		}
+	}
+	item.dirGen = cc.dirVersionLocked(parentID)
+	nowNano := time.Now().UnixNano()
+	if f := nowNano + cc.dirTTL.Nanoseconds(); f > item.freshUntilNano {
+		item.freshUntilNano = f
+	}
+	if s := nowNano + cc.staleTTL.Nanoseconds(); s > item.staleUntilNano {
+		item.staleUntilNano = s
+	}
+}
+
+// Delete 将条目移入回收站并原地更新父目录缓存及失效空间缓存。
 func (cc *CachedClient) Delete(ctx context.Context, parentID, entryID string) error {
 	realID, err := cc.resolveRealEntryID(ctx, parentID, entryID)
 	if err != nil {
@@ -871,7 +931,7 @@ func (cc *CachedClient) Delete(ctx context.Context, parentID, entryID string) er
 	if err := cc.client.Delete(ctx, parentID, realID); err != nil {
 		return err
 	}
-	cc.InvalidateDir(parentID)
+	cc.removeDirEntry(parentID, entryID, realID)
 	cc.invalidateSpace()
 	return nil
 }

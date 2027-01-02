@@ -290,6 +290,22 @@ func (f *FS) List(ctx context.Context, rawPath string) ([]provider.Entry, error)
 	return f.ListNode(ctx, node)
 }
 
+// IsDirEmptyForRemove 判断目录在删除语义下是否为空：
+// 若目录中仅残留已被各协议层 Unlink 短路吸收的 OS 虚拟元数据文件（如 .DS_Store / ._* / Thumbs.db / desktop.ini），
+// 视为用户可见内容已空，允许 Rmdir 将目录连同垃圾元数据一并移入 115 回收站，避免递归删目录总是漏留空文件夹。
+func (f *FS) IsDirEmptyForRemove(ctx context.Context, node Node) (bool, error) {
+	children, err := f.ListNode(ctx, node)
+	if err != nil {
+		return false, err
+	}
+	for _, ch := range children {
+		if ch.IsDir || !IsOSProbeName(ch.Name) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // ListNode 直接列出已解析目录节点的子节点，避免调用方重复 Resolve；无本地暂存覆盖时走零拷贝视图。
 func (f *FS) ListNode(ctx context.Context, node Node) ([]provider.Entry, error) {
 	if !node.Entry.IsDir {

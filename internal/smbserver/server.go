@@ -1508,7 +1508,7 @@ func (c *smbConn) releaseHandle(fh *smbHandle) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		if isDir {
-			if children, err := c.srv.fs.ListNode(ctx, node); err == nil && len(children) > 0 {
+			if empty, err := c.srv.fs.IsDirEmptyForRemove(ctx, node); err == nil && !empty {
 				return
 			}
 		}
@@ -2054,12 +2054,12 @@ func (c *smbConn) handleSetInfo(h smb2Header, msg []byte, cs *compoundState) []b
 			wantDel := inBuf[0] != 0
 			if wantDel && fh.isDir {
 				ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
-				children, err := c.srv.fs.ListNode(ctx, fh.node)
+				empty, err := c.srv.fs.IsDirEmptyForRemove(ctx, fh.node)
 				cancel()
 				if err != nil {
 					return buildSMB2ErrorResponse(h, mapVFSError(err), h.SessionID, h.TreeID)
 				}
-				if len(children) > 0 {
+				if !empty {
 					return buildSMB2ErrorResponse(h, statusDirectoryNotEmpty, h.SessionID, h.TreeID)
 				}
 			}
@@ -2074,12 +2074,12 @@ func (c *smbConn) handleSetInfo(h smb2Header, msg []byte, cs *compoundState) []b
 			wantDel := flags&0x00000001 != 0
 			if wantDel && fh.isDir {
 				ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
-				children, err := c.srv.fs.ListNode(ctx, fh.node)
+				empty, err := c.srv.fs.IsDirEmptyForRemove(ctx, fh.node)
 				cancel()
 				if err != nil {
 					return buildSMB2ErrorResponse(h, mapVFSError(err), h.SessionID, h.TreeID)
 				}
-				if len(children) > 0 {
+				if !empty {
 					return buildSMB2ErrorResponse(h, statusDirectoryNotEmpty, h.SessionID, h.TreeID)
 				}
 			}

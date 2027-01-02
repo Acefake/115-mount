@@ -501,3 +501,83 @@ func TestStagingStore_CloseWriterOnDirtyReenqueuesUpload(t *testing.T) {
 		t.Fatalf("expected CloseWriter on StagedDirty to return needUpload=true so cancelled uploads are re-queued")
 	}
 }
+
+// TestFS_IsDirEmptyForRemove_IgnoresOSProbeFiles 验证目录仅剩 .DS_Store / ._* / desktop.ini 时允许删除，
+// 而包含普通文件或子目录时必须拒绝删除。
+func TestFS_IsDirEmptyForRemove_IgnoresOSProbeFiles(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("cid") {
+		case "0":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"count": 3,
+				"data": []map[string]any{
+					{"cid": "10", "n": "probe_only", "te": 1700000000},
+					{"cid": "11", "n": "has_real_file", "te": 1700000000},
+					{"cid": "12", "n": "has_subdir", "te": 1700000000},
+				},
+			})
+		case "10":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"count": 3,
+				"data": []map[string]any{
+					{"fid": "f1", "n": ".DS_Store", "s": 6148, "pc": "p1", "te": 1700000000},
+					{"fid": "f2", "n": "._video.mp4", "s": 4096, "pc": "p2", "te": 1700000000},
+					{"fid": "f3", "n": "desktop.ini", "s": 128, "pc": "p3", "te": 1700000000},
+				},
+			})
+		case "11":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"count": 2,
+				"data": []map[string]any{
+					{"fid": "f4", "n": ".DS_Store", "s": 6148, "pc": "p4", "te": 1700000000},
+					{"fid": "f5", "n": "keep.txt", "s": 10, "pc": "p5", "te": 1700000000},
+				},
+			})
+		case "12":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"count": 1,
+				"data": []map[string]any{
+					{"cid": "13", "n": "sub", "te": 1700000000},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "count": 0, "data": []any{}})
+		}
+	}))
+	defer srv.Close()
+
+	raw := pan115.NewClient("UID=1", 0)
+	raw.SetBaseURL(srv.URL)
+	cc := pan115.NewCachedClient(raw, time.Minute, time.Hour)
+	defer cc.Close()
+	fs := New(cc, "0", nil, false)
+
+	ctx := context.Background()
+	n10, err := fs.Resolve(ctx, "/probe_only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty, err := fs.IsDirEmptyForRemove(ctx, n10); err != nil || !empty {
+		t.Fatalf("expected probe_only dir to be removable, got empty=%v err=%v", empty, err)
+	}
+
+	n11, err := fs.Resolve(ctx, "/has_real_file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty, err := fs.IsDirEmptyForRemove(ctx, n11); err != nil || empty {
+		t.Fatalf("expected has_real_file dir to NOT be removable, got empty=%v err=%v", empty, err)
+	}
+
+	n12, err := fs.Resolve(ctx, "/has_subdir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty, err := fs.IsDirEmptyForRemove(ctx, n12); err != nil || empty {
+		t.Fatalf("expected has_subdir dir to NOT be removable, got empty=%v err=%v", empty, err)
+	}
+}
