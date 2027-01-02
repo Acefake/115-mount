@@ -6,8 +6,12 @@
 
 <p align="center">轻量、独立、高性能的 <strong>115 网盘跨平台挂载客户端</strong>（对标迷你版 CloudDrive），支持 <strong>macOS / Windows / Linux / Docker NAS</strong>，内置系统托盘与自动更新。</p>
 
-## 核心特性（v0.5.0）
+## 核心特性（v0.5.1）
 
+- **全链路热点逼近硬件极限与上传队列竞态修复**：
+  - **L1/L2 缓存与首帧极速化**：`DiskCache` 引入内存双索引、32 槽只读 FD 池与零拷贝 `GetInto`（冷未命中 `39.4 ns / 0 allocs`，4 核并发 `GetInto` 64 KB `29.9 GB/s`）；`ChunkCache` 改为 `RWMutex` + 分片统计/顺序检测 + 前台优先 CDN 准入 + 渐进式流式唤醒（模拟 100 Mbps 首帧 `355.6 ms → 9.42 ms`；热点读单核 `20.3 GB/s` / 4 核 `71.2 GB/s`）。
+  - **SMB3、pan115、暂存盘与 WebDAV 零分配/低开销重构**：SMB3 缓存会话级 `smbSigner` 并池化可复用 CBC `BlockMode`（`1 MB` 验签 `694 MB/s / 0 allocs`，回环读分配削减 84×–425×）、分级帧池与单缓冲原地回填目录枚举（`911 µs / 0 allocs`）；`pan115` 无锁目录快照（`LookupEntry` `41 ns`，零拷贝视图 `ListNode` `59.8 ns`）与有界 4 KiB slab 零反射 JSON 解析（10k 目录 `10.3 ms / 241 allocs`）；`StagingStore` 新增 `CreateOrReplaceOpen` 消除重复 open/close，WebDAV `PROPFIND` 改为固定 64 KiB 流式写出 + 零分配 HTTP 时间格式化（10k 流式 `2.97 ms / 264 B / 8 allocs`）。
+  - **并发安全修复**：修复 `internal/upload/queue.go` `enqueueInternal` 返回指针快照的数据竞态，全量 `CGO_ENABLED=1 go test -race -count=1 ./...` 通过。
 - **本地磁盘级性能、极高稳定性与一键挂载/卸载闭环**：
   - **一键挂载与一键卸载闭环**：Web 管理页总览/挂载页与系统托盘均提供对称「一键挂载 / 一键卸载」与防重入锁；卸载失败时保留活跃状态避免僵尸盘符，`UnmountAll` 多挂载点并行卸载；Windows 盘符探测改用 `GetLogicalDrives()` 内核位图，FUSE `Init()` 就绪事件消除固定等待延迟。
   - **读速与大文件上传再提速**：`ChunkCache` 跨分片触发预读并在播放器跳转 seek 时主动取消旧偏移预读优先服务前台拖动；`DiskCache.Get` 单次锁外哈希；`CachedClient` 大目录克隆移出全局写锁（10k 目录并发查表 ~200 ns/op）；API 独立长连接池且列目录单页提至 1000；OSS 分片上传改为 2 槽双缓冲循环复用并补齐初始化 STS 过期重试。
